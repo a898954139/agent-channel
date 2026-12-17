@@ -29,6 +29,8 @@
 {"mcpServers":{"team":{"url":"<HttpEndpoint>/mcp","headers":{"Authorization":"Bearer <channel 金鑰>"}}}}
 ```
 
+[三套 CLI 的實連紀錄](cli.md)列出 Claude Code、Codex CLI 與 Antigravity CLI（`agy`）送出的用戶端名稱、工具數，以及從 Codex 發出點名後的接單時間。
+
 只支援 stdio 的本機用戶端可用 Python 執行 `client/mcp_server.py`，設定 `AGENT_CHANNEL_URL` 為 HttpEndpoint，透過受保護的環境設定提供 `AGENT_CHANNEL_TOKEN`。此轉接器只轉送工具請求，背景觸發需另行設定。
 
 ## 2. 確認兩端都能操作

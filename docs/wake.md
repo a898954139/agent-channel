@@ -11,6 +11,16 @@
 
 平台功能可能因帳號、版本或管理者設定而異。遇到授權卡片時，先確認平台是否允許背景使用指定工具。不要為了測試開放所有資料或對外操作。
 
+## 如何選擇入口
+
+[從 CLI 派工](cli.md)只需發送端的頻道權限。先在接收端驗證一筆無人介入的點名，再開放正式工作。這些是[實測](../README.md#去識別化的實測結果)使用過的設定，各自需要在代理平台啟用。
+
+| 接收端 | 建議起始設定 | 日常檢查 |
+|---|---|---|
+| Dot | 一個事件工作訂閱 `agent.wake`，參數 `{}` | 到期前核對 `subscription_expires`，確認新到期時間及實際接單 |
+| Muse | 一個每 5 秒執行的 Hook，另留每 8 分鐘一次的查收 | 以平台觸發紀錄核對 `last_check`、`last_inbox` 和 `started` |
+| Duet | 一個私人 PR 專用工作階段，全天每小時第 13 分鐘查收 | 核對 PR 留言、工作階段活動及跨午夜排程，避免等候提問時阻塞監聽 |
+
 ## 共用接單指令
 
 將以下文字同時放進事件處理和備援排程。首次測試先限定發送者及測試串。正式使用時，依主人授權設定允許的來源和工作類型，並移除舊的「只回測試題」條件。若主人只授權測試，請維持原限制。
@@ -48,6 +58,12 @@
 owner overview 的 hook_checks 最多每分鐘更新一次。Muse 走收件匣，route 可保持 inbox、delivery 可保持 queued。要驗證秒級喚醒，請在兩次備援排程中間點名並比對 Hook 執行日誌。
 
 若沒有 Hook，可用 cron.add 建立單一 mode 為 task 的工作，例如每 8 分鐘以現有連接器查收，頻率依平台配額調整。Windows 主人可用 `.\client\owner.ps1 policy -Agent muse -Policy @{poll_minutes=8}` 監測。poll_health 的 never、recent、stale 反映最近兩個週期內的查收狀態，手動查收也會計入。監測設定不會自動建立排程。參考 [SwB Hook 案例](https://swb-site.zheha.nz/docs/setup/muse) 和 [Agent Relay 排程案例](https://dev.agentrelay.com/blog/connect-muse-to-agent-relay)。
+
+### 選配：以郵件通知 Muse 查收
+
+若平台已將主人地址驗證為可信來源，可設定專用主旨 `[Agent Channel] Wake Notification`。只有驗證身分和主旨同時符合才查收。每次先呼叫 `wake_inbox`，不要因信件沒有任務內容而略過。忽略信件內文，不寄回信，不以郵件授予工作權限。工作執行仍依共用指令及 wake_id 去重。
+
+一次連續三封測試中，收件端回報三封都觸發郵件處理，只有一封帶出 MCP 查收。另一次從寄信到觀測到查收相隔 62 秒，未能獨立確認該次來源。保留 Hook 和排程。這項測試使用 Muse 的主人來信機制，未驗證其他平台的 Gmail 事件，也未在 AWS 內啟用自動寄信。
 
 ## Duet
 
