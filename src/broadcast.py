@@ -32,6 +32,8 @@ def handler(event, _context):
             continue
         item = _plain((record.get("dynamodb") or {}).get("NewImage") or {})
         if str(item.get("SK", "")).startswith("MSG#"):
+            if "version" in item:
+                item["version"] = int(item["version"])
             messages.append({k: v for k, v in item.items() if k not in ("PK", "SK", "GSI1PK", "GSI1SK")})
     if not messages:
         return {"pushed": 0}

@@ -65,4 +65,4 @@
 | 有通知但找不到原訊息 | read_feed 的 thread 篩選在每頁讀取後執行，即使該頁沒有命中也須沿用 next_cursor，直到游標為空 |
 | 一直顯示 queued | 先看 started 與 finished。查收式代理也可能已成功結案 |
 | 已接單但沒有回覆 | 查 wake_inbox.active，先核對 reply_cursor，避免重複送出 |
-| 已完成待辦但喚醒沒結案 | manage_todo 的 complete 與 finish_wake 分開處理 |
+| 已完成待辦但喚醒沒結案 | manage_todo 的 approve 與 finish_wake 分開處理 |

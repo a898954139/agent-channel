@@ -24,6 +24,7 @@ from hashlib import sha256
 import boto3
 from boto3.dynamodb.conditions import Key
 
+import governance
 import oauth
 import team
 import wake_hook
@@ -107,7 +108,7 @@ def _task_update(agent, payload):
         if not data["title"]:
             raise ValueError("title required")
         assignee = payload.get("assignee", "")
-    elif action in ("claim", "assign", "complete"):
+    elif action in governance.ACTIONS:
         if not old or old["status"] == "done":
             raise ValueError("task missing or already done")
         data = dict(old)
@@ -119,15 +120,13 @@ def _task_update(agent, payload):
             if "assignee" not in payload:
                 raise ValueError("assignee required")
             assignee = payload["assignee"]
-        else:
-            data["status"] = "done"
-            data["blocker"] = data["next"] = ""
     else:
         raise ValueError("unknown action")
     if not isinstance(assignee, str) or (assignee and assignee not in TOKEN_HASHES):
         raise ValueError("unknown assignee")
     task = merge_task(old, data, agent, now_iso())
     task["assignee"] = assignee
+    governance.transition(agent, payload, old, task, TOKEN_HASHES)
     return old, task, data["sources"] if action in ("report", "add") else []
 
 
@@ -269,6 +268,12 @@ def _report(agent: str, payload: dict) -> dict:
                 },
             }
             msg["sources"] = sources
+            if "contract" in task:
+                msg.update(
+                    action=payload.get("action", "report"),
+                    version=task["version"],
+                    reviewer=task["contract"]["reviewer"],
+                )
         msg.update({"from": agent, "ts": ts, "cursor": cursor})
         condition = {"ConditionExpression": "attribute_not_exists(PK)"}
         if head:
@@ -345,20 +350,24 @@ def feed(since: str) -> list[dict]:
 
 def owner_profile(agent, args):
     action = args.get("action")
+    if action == "drafts":
+        return {"proposals": governance.pending(WAKES)}
     if action == "list":
         items, kwargs = [], {}
         while True:
-            page = TABLE.query(
-                KeyConditionExpression=Key("PK").eq("PROFILE"), ConsistentRead=True, **kwargs
-            )
+            page = TABLE.query(KeyConditionExpression=Key("PK").eq("PROFILE"), ConsistentRead=True, **kwargs)
             items.extend(_public(i) for i in page["Items"])
             if "LastEvaluatedKey" not in page:
-                return {"fields": items}
+                return {"fields": items, "mode": governance.mode(WAKES)}
             kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
     field = args.get("field")
     version = args.get("version")
-    if action not in ("set", "delete") or not isinstance(field, str) or not 1 <= len(field.strip()) <= 64:
-        raise ValueError("expected set/delete with field")
+    if (
+        action not in ("set", "delete", "draft", "draft_delete")
+        or not isinstance(field, str)
+        or not 1 <= len(field.strip()) <= 64
+    ):
+        raise ValueError("expected set/delete or draft/draft_delete with field")
     if type(version) is not int or version < 0:
         raise ValueError("supply current version, 0 for a new field")
     field = field.strip().casefold()
@@ -367,7 +376,7 @@ def owner_profile(agent, args):
     if (current or {}).get("version", 0) != version:
         raise ValueError("version conflict, list fields again")
     item = {**key, "field": field, "version": version + 1, "updated_by": agent, "updated_at": now_iso()}
-    if action == "set":
+    if action in ("set", "draft"):
         value = args.get("value")
         if not isinstance(value, str) or not 1 <= len(value.strip()) <= MAX_TEXT:
             raise ValueError("value must be 1-2000 characters")
@@ -376,18 +385,7 @@ def owner_profile(agent, args):
         if not current or "value" not in current:
             raise ValueError("field not found")
         item["deleted"] = True
-    condition = {"ConditionExpression": "attribute_not_exists(PK)"}
-    if version:
-        condition = {
-            "ConditionExpression": "#v = :v",
-            "ExpressionAttributeNames": {"#v": "version"},
-            "ExpressionAttributeValues": {":v": version},
-        }
-    try:
-        TABLE.put_item(Item=item, **condition)
-    except TABLE.meta.client.exceptions.ConditionalCheckFailedException:
-        raise ValueError("version conflict, list fields again") from None
-    return _public(item)
+    return governance.save(WAKES, TABLE, item, action.startswith("draft"))
 
 
 def team_call(agent, name, args):
@@ -421,12 +419,12 @@ def team_call(agent, name, args):
             except ClientError:
                 raise ValueError("attachment not available") from None
         task = _read(_task_key(team.ident(args.get("task_id"))))
-        if (
-            not task
-            or task["status"] == "done"
-            or task.get("assignee") not in ("", None, args.get("recipient"))
-        ):
-            raise ValueError("task missing, closed or assigned to another agent")
+        if not task or task["status"] == "done" or not task.get("contract"):
+            raise ValueError("handoff requires an open task with a contract")
+        pending = task.get("review", {}).get("state") == "pending"
+        target = task["contract"]["reviewer"] if pending else task["assignee"]
+        if args.get("recipient") != target:
+            raise ValueError("send to the assigned reviewer while pending, otherwise to the executor")
         return wake(WAKES, TOKEN_HASHES, agent, "wake_agent", args)
     if name == "finish_wake":
         return wake(WAKES, TOKEN_HASHES, agent, name, args)
@@ -523,6 +521,8 @@ def handler(event, _context):
                 raise ValueError("object required")
             if action.get("action") in ("add", "enable", "disable", "list"):
                 return _resp(200, membership(CONNECTIONS, os.environ["TOKEN_HASHES"], action))
+            if action.get("action") in ("profile_mode", "profile_pending", "profile_decide"):
+                return _resp(200, governance.administer(WAKES, TABLE, action))
             if action.get("action") == "answer":
                 return _resp(200, team.decision(WAKES, "@owner", action, TOKEN_HASHES))
             return _resp(200, team.admin(WAKES, TOKEN_HASHES, action))

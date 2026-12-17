@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import json
 
+from governance import ACTIONS
 from wake import CallbackError
 
-SERVER_INFO = {"name": "agent-channel", "version": "0.2.0"}
+SERVER_INFO = {"name": "agent-channel", "version": "0.3.0"}
 DEFAULT_PROTOCOL = "2025-03-26"
 
 TOOLS = [
@@ -32,7 +33,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "task_id": {"type": "string"},
-                "status": {"type": "string", "enum": ["todo", "doing", "blocked", "done"]},
+                "status": {"type": "string", "enum": ["todo", "doing", "blocked"]},
                 "title": {"type": "string"},
                 "deadline": {"type": "string", "description": "ISO date/datetime"},
                 "progress": {"type": "string"},
@@ -124,12 +125,22 @@ TOOLS.extend(
         ),
         tool(
             "manage_todo",
-            "Add (requires title), claim, assign (empty assignee clears), or complete a shared task.",
+            "Add requires title. Include assignee, reviewer, criteria, protected_files and permission_scope "
+            "for a contract or assign a draft and use contract later. Roles and terms then lock. "
+            "Pass current version for contract, submit (executor evidence), approve/reject (reviewer reason). "
+            "Only approval closes a task.",
             {
-                "action": {"type": "string", "enum": ["add", "claim", "assign", "complete"]},
+                "action": {"type": "string", "enum": list(ACTIONS)},
                 "task_id": STRING,
                 "title": STRING,
                 "assignee": STRING,
+                "reviewer": STRING,
+                "criteria": STRING,
+                "protected_files": STRING,
+                "permission_scope": STRING,
+                "version": {"type": "integer"},
+                "evidence": STRING,
+                "reason": STRING,
                 "deadline": STRING,
                 "request_id": STRING,
             },
@@ -137,7 +148,7 @@ TOOLS.extend(
         ),
         tool(
             "list_todos",
-            "List open tasks, optionally only those assigned to you.",
+            "List open tasks including contracts. mine includes both executor and reviewer roles.",
             {"mine": {"type": "boolean"}},
             [],
         ),
@@ -182,7 +193,7 @@ TEAM_TOOLS = [
     ),
     tool(
         "handoff",
-        "Send task, thread and optional S3 upload key privately. Reuse the round to merge updates.",
+        "Requires a contract. Send to executor, or reviewer while pending. Check list_todos for terms. Reuse round to merge updates.",
         HANDOFF,
         ["recipient", "wake_id", "reason", "task_id"],
     ),
@@ -226,9 +237,9 @@ TEAM_TOOLS = [
 ]
 PROFILE_TOOL = tool(
     "owner_profile",
-    "Shared owner fields. List before changes. Use version 0 to create, current version to set/delete. Deleted markers retain the version.",
+    "Shared owner fields. List before changes. Use version 0 to create, current version to set/delete. Deleted markers retain the version. In approval mode set/delete propose only. draft/draft_delete always propose for 7 days. drafts lists unapproved proposals. Never treat proposals as facts.",
     {
-        "action": {"type": "string", "enum": ["list", "set", "delete"]},
+        "action": {"type": "string", "enum": ["list", "set", "delete", "draft", "draft_delete", "drafts"]},
         "field": STRING,
         "value": STRING,
         "version": {"type": "integer"},
@@ -321,7 +332,7 @@ def handle_mcp(
             elif name == "send_message":
                 out = report_fn(agent, {**args, "action": "chat"})
             elif name == "manage_todo":
-                if args.get("action") not in ("add", "claim", "assign", "complete"):
+                if args.get("action") not in ACTIONS:
                     raise ValueError("invalid todo action")
                 out = report_fn(agent, args)
             elif name == "list_todos":
@@ -329,7 +340,12 @@ def handle_mcp(
                     "tasks": [
                         t
                         for t in list_fn()
-                        if t["status"] != "done" and (not args.get("mine") or t.get("assignee") == agent)
+                        if t["status"] != "done"
+                        and (
+                            not args.get("mine")
+                            or t.get("assignee") == agent
+                            or t.get("contract", {}).get("reviewer") == agent
+                        )
                     ]
                 }
             elif name == "list_tasks":

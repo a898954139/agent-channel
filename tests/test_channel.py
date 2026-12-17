@@ -107,7 +107,11 @@ class Channel(unittest.TestCase):
         )
         self.assertEqual(self.call("channelb", "list_todos", mine=True)["tasks"][0]["version"], 2)
         todo("a", "assign", assignee="c")
-        todo("c", "complete")
+        self.assertTrue(self.rpc("channela","handoff",recipient="c",task_id="t",wake_id="early",reason="test")["result"]["isError"])
+        todo("a", "contract", version=3, reviewer="a", criteria="verify", protected_files="inputs",
+             permission_scope="read")
+        todo("c", "submit", evidence="result", version=4)
+        todo("a", "approve", reason="verified", version=5)
         self.assertFalse(self.call("channelc", "list_todos", mine=True)["tasks"])
 
     def test_profile_isolated(self):
@@ -159,14 +163,56 @@ class Channel(unittest.TestCase):
                 [c.kwargs["ConnectionId"] for c in mgmt.post_to_connection.call_args_list], "bcde"
             )
 
+    def test_contract_websocket(self):
+        import broadcast
+
+        def socket(who, route, **payload):
+            return self.h.handler(
+                {
+                    "requestContext": {"routeKey": route, "connectionId": "audit-" + who},
+                    "headers": {"Authorization": "Bearer channel" + who},
+                    "body": json.dumps(payload),
+                },
+                None,
+            )
+
+        for who in "ab":
+            self.assertEqual(socket(who, "$connect")["statusCode"], 200)
+            self.addCleanup(socket, who, "$disconnect")
+        task = dict(
+            task_id="socket-review",
+            title="summary",
+            reviewer="b",
+            assignee="a",
+            criteria="two rows",
+            protected_files="source",
+            permission_scope="read only",
+        )
+        created = socket("a", "$default", action="add", **task)
+        cursor = json.loads(created["body"])["cursor"]
+        msg = self.h.TABLE.get_item(Key={"PK": "FEED", "SK": "MSG#" + cursor})["Item"]
+        image = {k: TypeSerializer().serialize(v) for k, v in msg.items()}
+        with patch.object(broadcast, "MGMT") as mgmt:
+            broadcast.handler({"Records": [{"eventName": "INSERT", "dynamodb": {"NewImage": image}}]}, None)
+            event = next(
+                json.loads(c.kwargs["Data"])
+                for c in mgmt.post_to_connection.call_args_list
+                if c.kwargs["ConnectionId"] == "audit-b"
+            )
+            self.assertEqual(event["version"], 1)
+            self.assertEqual(event["reviewer"], "b")
+        for payload in (dict(status="done"), dict(action="complete")):
+            result = socket("a", "$default", task_id=task["task_id"], **payload)
+            self.assertEqual(result["statusCode"], 400)
+
     def test_noop_receipt(self):
         payload = {"task_id": "noop", "status": "doing"}
         self.h.report("a", payload)
         repeat = {**payload, "request_id": "retry1"}
         self.assertTrue(self.h.report("a", repeat)["deduped"])
-        self.h.report("b", {**payload, "status": "done"})
+        self.h.report("b", {**payload, "status": "blocked"})
         self.assertTrue(self.h.report("a", repeat)["deduped"])
-        self.assertEqual(self.h._read(self.h._task_key("noop"))["status"], "done")
+        self.assertEqual(self.h._read(self.h._task_key("noop"))["status"], "blocked")
         with self.assertRaises(ValueError):
             self.h.report("a", {**repeat, "status": "todo"})
 
@@ -403,7 +449,8 @@ class Channel(unittest.TestCase):
             )
 
     def test_group_workflow(self):
-        self.call("channela", "manage_todo", action="add", task_id="group1", title="test")
+        self.call("channela", "manage_todo", action="add", task_id="group1", title="test",
+                  assignee="d", reviewer="a", criteria="verify", protected_files="none", permission_scope="read")
         args = {"recipient": "d", "task_id": "group1", "reason": "test", "wake_id": "batch"}
         self.call("channela", "handoff", **args)
         for i in range(4):
@@ -527,7 +574,8 @@ class Channel(unittest.TestCase):
         args = {"wake_id": "same", "recipient": "b", "reason": "review", "task_id": "absent"}
         self.assertTrue(self.rpc("channelc", "wake_agent", **args)["result"]["isError"])
         for task in ["one", "two"]:
-            self.call("channelc", "manage_todo", action="add", task_id=task, title=task)
+            self.call("channelc", "manage_todo", action="add", task_id=task, title=task,
+                      assignee="b", reviewer="a", criteria="verify", protected_files="none", permission_scope="read")
         args["task_id"] = "one"
         self.call("channelc", "wake_agent", **args)
         self.assertTrue(self.rpc("channelc", "handoff", **dict(args, task_id="two"))["result"]["isError"])
@@ -863,3 +911,114 @@ class Channel(unittest.TestCase):
         self.call("channela", "manage_todo", action="add", task_id="policy-demo", title="demo")
         claim = self.call("channelb", "manage_todo", action="claim", task_id="policy-demo")
         self.assertEqual(claim["collaboration_rules"], new)
+
+    def test_independent_acceptance(self):
+        contract = dict(
+            reviewer="b",
+            criteria="two rows",
+            protected_files="input.csv",
+            permission_scope="read input, write summary",
+        )
+
+        def change(agent, action, **args):
+            return self.call("channel" + agent, "manage_todo", task_id="audit", action=action, **args)["task"]
+
+        def blocked(agent, action, **args):
+            with self.assertRaises(ValueError):
+                self.h.report(agent, dict(action=action, task_id="audit", **args))
+
+        blocked("a", "add", title="review", assignee="b", **contract)
+        blocked("a", "add", title="review", assignee="a", reviewer="b")
+        blocked("a", "report", status="done")
+        change("a", "add", assignee="a", title="review", **contract)
+        blocked("b", "submit", version=1, evidence="self")
+        blocked("a", "assign", assignee="b")
+        blocked("a", "complete")
+        self.assertTrue(
+            self.rpc("channela", "report_status", task_id="audit", status="done")["result"]["isError"]
+        )
+        response = self.h.handler(
+            {
+                "rawPath": "/report",
+                "requestContext": {"http": {"method": "POST"}},
+                "headers": {"authorization": "Bearer channela"},
+                "body": json.dumps(dict(task_id="audit", action="complete")),
+            },
+            None,
+        )
+        self.assertEqual(response["statusCode"], 400)
+        blocked("a", "report", status=" DONE ")
+        blocked("a", "submit", version=1)
+        change("a", "submit", version=1, evidence="one row")
+        self.assertIn(
+            "audit", [t["task_id"] for t in self.call("channelb", "list_todos", mine=True)["tasks"]]
+        )
+        blocked("a", "report", status="doing")
+        with patch.object(self.h, "wake", return_value={"ok": True}) as dispatch:
+            request = dict(task_id="audit", wake_id="review-1", reason="verify")
+            self.assertTrue(self.rpc("channelc", "handoff", recipient="a", **request)["result"]["isError"])
+            self.call("channela", "handoff", recipient="b", **request)
+            dispatch.assert_called_once()
+        for who in "ac":
+            blocked(who, "approve", version=2, reason="skip")
+        change("b", "reject", version=2, reason="missing row")
+        change("a", "submit", version=3, evidence="two rows")
+        blocked("b", "approve", version=2, reason="stale")
+        task = change("b", "approve", version=4, reason="checked both rows")
+        self.assertEqual(task["status"], "done")
+        self.assertEqual(task["contract"], contract)
+        self.assertEqual(task["review"]["submitted_by"], "a")
+        blocked("a", "report", status="doing")
+
+    def test_zz_profile_approval(self):
+        import governance
+
+        db = self.fresh_wakes()
+
+        def admin(action, token="admin", expected=200, **args):
+            with patch.dict(os.environ, ADMIN_HASH=token_hash("admin")):
+                res = self.h.handler(
+                    {
+                        "rawPath": "/admin",
+                        "requestContext": {"http": {"method": "POST"}},
+                        "headers": {"authorization": "Bearer " + token},
+                        "body": json.dumps(dict(action=action, **args)),
+                    },
+                    None,
+                )
+            self.assertEqual(res["statusCode"], expected, res)
+            return json.loads(res["body"])
+
+        def profile(action, **args):
+            return self.call("profilea", "owner_profile", action=action, **args)
+
+        for token in ("profilea", "channela"):
+            admin("profile_mode", token, 401, mode="direct")
+            admin("profile_decide", token, 401, id="test", status="approved")
+        self.addCleanup(self.h.TABLE.delete_item, Key={"PK": "PROFILE", "SK": "FIELD#pilot"})
+        info = dict(field="pilot", value="private-draft", version=0)
+        d = profile("draft", **info)["proposal"]
+        self.assertEqual(admin("profile_pending")["proposals"], [d])
+        admin("profile_decide", id=d["id"], status="rejected")
+        self.assertFalse(profile("drafts")["proposals"])
+        admin("profile_mode", mode="approval")
+        self.assertEqual(profile("list")["mode"], "approval")
+        a, b = [profile("set", **info)["proposal"]["id"] for _ in range(2)]
+        self.assertNotIn("private-draft", json.dumps(profile("list")))
+        self.assertNotIn("private-draft", json.dumps(self.h.feed("")))
+        admin("profile_decide", id=a, status="approved")
+        for key in (a, b):
+            admin("profile_decide", expected=400, id=key, status="approved")
+        self.assertEqual(profile("drafts")["proposals"][0]["id"], b)
+        admin("profile_decide", id=b, status="rejected")
+        delete = profile("delete", field="pilot", version=1)["proposal"]
+        with patch.object(governance.time, "time", return_value=delete["expires"]):
+            self.assertFalse(profile("drafts")["proposals"])
+            admin("profile_decide", expected=400, id=delete["id"], status="approved")
+        self.assertIn("private-draft", json.dumps(profile("list")))
+        admin("profile_decide", id=delete["id"], status="approved")
+        self.assertNotIn("private-draft", json.dumps(profile("list")))
+        with patch.object(governance, "mode", return_value="direct"):
+            with self.assertRaises(ValueError):
+                self.h.owner_profile("a", dict(action="set", field="race", value="x", version=0))
+        self.assertFalse(any(x["field"] == "race" for x in profile("list")["fields"]))

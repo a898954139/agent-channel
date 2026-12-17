@@ -1,7 +1,7 @@
 # PowerShell 5.1 or 7. Run locally as the vault owner.
 param(
- [ValidateSet('overview','rules','answer','pause','resume','revoke','policy','add','disable','enable','list')][string]$Action='overview',
- [string]$Id, [string]$Answer, [ValidateSet('approved','rejected','answered')][string]$Status='answered',
+ [ValidateSet('overview','profile_mode','profile_pending','profile_decide','rules','answer','pause','resume','revoke','policy','add','disable','enable','list')][string]$Action='overview',
+ [ValidateSet('direct','approval')][string]$Mode, [string]$Id, [string]$Answer, [ValidateSet('approved','rejected','answered')][string]$Status='answered',
  [string[]]$Rules, [long]$Version=-1,
  [string]$Grant, [string]$Agent, [hashtable]$Policy=@{}
 )
@@ -55,6 +55,11 @@ try {
    'revoke' {@{action='revoke';grant=$Grant}}
    'policy' {@{action='policy';agent=$Agent}+$Policy}
    'overview' {@{action='overview'}}
+   'profile_mode' {
+     if($Mode){@{action='profile_mode';mode=$Mode}}else{@{action='profile_mode'}}
+   }
+   'profile_pending' {@{action='profile_pending'}}
+   'profile_decide' {@{action='profile_decide';id=$Id;status=$Status}}
    'rules' {
      if($PSBoundParameters.ContainsKey('Rules')){
        if($Version -lt 0){throw 'Read rules first and pass -Version'}

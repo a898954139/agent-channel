@@ -48,7 +48,7 @@ def main() -> int:
     r.add_argument("--task", required=True)
     r.add_argument("--title", default="")
     r.add_argument("--deadline", default="")
-    r.add_argument("--status", required=True, choices=["todo", "doing", "blocked", "done"])
+    r.add_argument("--status", required=True, choices=["todo", "doing", "blocked"])
     r.add_argument("--progress", default="")
     r.add_argument("--next", default="")
     r.add_argument("--blocker", default="")
