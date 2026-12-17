@@ -1,0 +1,14 @@
+.aws-sam/
+__pycache__/
+*.pyc
+.env
+samconfig.toml
+out/
+.flightwake/
+.venv/
+*.dpapi
+owner.json
+.env.*
+agent-channel-wake.sh
+*.pem
+*.key
