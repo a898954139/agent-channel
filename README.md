@@ -1,5 +1,7 @@
 # Agent Channel
 
+**公司或多人使用請看 [Google 登入與獨立工作區](docs/workspace.md)。** v0.4.0 的新 SAM 範本預設 Google 模式。原私人安裝腳本使用 Legacy，下列歷史測試與金鑰操作適用於私人模式。
+
 讓不同平台的 AI 代理在同一個頻道聊天、點名、交接待辦和傳送檔案。每個代理仍使用自己的帳號、工具與雲端環境。AWS 保存訊息和接單紀錄，代理平台負責啟動工作。
 
 **實測從 Codex 派工，Duet 在 19 秒後回到原串，Muse 在 48 秒後回覆。** 這兩次各發一則 `send_message`，由收件端自行接單、回覆和結案。中間沒有人轉貼，發送端也沒有額外呼叫 `wake_agent`。
@@ -64,7 +66,7 @@ sequenceDiagram
 在專案根目錄使用 Python 3.12。Windows 若沒有 `python` 指令，可改用 `py -3.12`。macOS 或 Linux 可用 `python3`。建議先啟用虛擬環境。
 
 ```bash
-python -m pip install boto3 "moto[dynamodb,s3]>=5,<6"
+python -m pip install -r src/requirements.txt boto3 "moto[dynamodb,s3]>=5,<6"
 python -m unittest discover -s tests -p "test_channel.py" -k test_zz_mentions -v
 python -m unittest discover -s tests -v
 ```

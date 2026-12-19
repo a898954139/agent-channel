@@ -353,6 +353,190 @@ class Channel(unittest.TestCase):
         self.assertEqual(len(first), 200)
         self.assertEqual(len(self.h.feed(first[-1]["cursor"])), 1)
 
+    def test_google_workspace(self):
+        import hashlib
+        import re
+        import secrets
+        from urllib.parse import urlencode
+
+        import oauth
+        import workspace
+
+        config = dict(
+            client_id="test-client",
+            client_secret="test-secret",
+            users={"123": dict(agent="alice", tools=["agent_directory", "read_feed", "wake_hook"])},
+            roles={"123456789012:worker": dict(agent="worker", tools=["read_feed"])},
+        )
+        ctx = {"apiId": "demo", "stage": "prod"}
+        with (
+            patch.dict(os.environ, AWS_REGION="us-east-1", STACK_NAME="team-one", AUTH_MODE="Google"),
+            patch("workspace.load") as load,
+        ):
+            ws = workspace.Workspace(config, 1)
+            load.return_value = ws
+            origin = oauth.address(ctx)
+
+            def req(path, data=None, query=None, cookies=(), token=None):
+                headers = {"origin": origin, "content-type": "application/x-www-form-urlencoded"}
+                if token:
+                    headers["authorization"] = "Bearer " + token
+                ctx["http"] = {"method": "GET" if data is None else "POST"}
+                ctx["routeKey"] = ctx["http"]["method"] + " " + path
+                event = dict(
+                    requestContext=ctx,
+                    rawPath=path,
+                    headers=headers,
+                    cookies=cookies,
+                    body=urlencode(data) if isinstance(data, dict) else data,
+                    rawQueryString=urlencode(query or {}),
+                )
+                return self.h.handler(event, None)
+
+            self.assertEqual(req("/mcp", "{}", token="channela")["statusCode"], 401)
+            self.assertEqual(req("/owner/mcp", "{}", token="profilea")["statusCode"], 401)
+            self.assertEqual(req("/messages", token="channela")["statusCode"], 403)
+            self.assertEqual(req("/admin", "{}")["statusCode"], 403)
+            self.assertEqual(
+                self.h.handler({"requestContext": {"routeKey": "$connect"}}, None)["statusCode"], 403
+            )
+            client = json.loads(
+                req("/oauth/register", json.dumps(dict(redirect_uris=[oauth.REDIRECT])))["body"]
+            )["client_id"]
+            verifier = secrets.token_urlsafe(48)
+            challenge = (
+                base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+            )
+            params = dict(
+                resource=origin + "/prod/mcp",
+                client_id=client,
+                state="test",
+                response_type="code",
+                code_challenge_method="S256",
+                code_challenge=challenge,
+                redirect_uri=oauth.REDIRECT,
+            )
+
+            def begin():
+                res = req("/oauth/authorize", query=params)
+                self.assertEqual(res["statusCode"], 303)
+                self.assertIn("HttpOnly", res["cookies"][0])
+                location = urlparse(res["headers"]["Location"])
+                self.assertEqual(location.hostname, "accounts.google.com")
+                redirect = parse_qs(location.query)
+                self.assertEqual(redirect["redirect_uri"], [origin + "/prod" + workspace.CALLBACK])
+                return dict(state=redirect["state"][0], code="fake"), [res["cookies"][0].split(";")[0]]
+
+            query, cookies = begin()
+            self.assertEqual(req(workspace.CALLBACK, query=query)["statusCode"], 400)
+
+            def callback(sub):
+                q, c = begin()
+                with patch("workspace.verify", return_value=sub):
+                    page = req(workspace.CALLBACK, query=q, cookies=c)
+                    self.assertEqual(req(workspace.CALLBACK, query=q, cookies=c)["statusCode"], 400)
+                return page, c
+
+            self.assertEqual(callback("777")[0]["statusCode"], 400)
+            params["resource"] = origin + "/prod/owner/mcp"
+            self.assertEqual(callback("123")[0]["statusCode"], 400)
+            params["resource"] = origin + "/prod/mcp"
+            page, cookies = callback("123")
+            self.assertNotIn('type="password"', page["body"])
+            nonce = re.search(r'name="nonce" value="([^"]+)"', page["body"])[1]
+            response = req("/oauth/authorize", dict(nonce=nonce, credential="channelb"), cookies=cookies)
+            cb = parse_qs(urlparse(response["headers"]["Location"]).query)
+            code = dict(
+                code=cb["code"][0],
+                client_id=client,
+                grant_type="authorization_code",
+                code_verifier=verifier,
+            )
+            self.assertEqual(req("/oauth/token", dict(code, code_verifier="X" * 48))["statusCode"], 400)
+            first = json.loads(req("/oauth/token", code)["body"])
+            self.assertEqual(first["expires_in"], 900)
+            token = first["access_token"]
+            self.assertEqual(oauth.resolve(self.h.WAKES, token, "channel", ws.channel)["agent"], "alice")
+            self.assertEqual(req("/owner/mcp", "{}", token=token)["statusCode"], 401)
+            self.assertEqual(
+                [
+                    t["name"]
+                    for t in self.rpc(token)["result"]["tools"]
+                    if t["name"] != "agent_directory"
+                ],
+                ["read_feed"],
+            )
+            self.assertIn("error", self.rpc(token, "send_message", text="blocked"))
+            self.assertIn("error", self.rpc(token, "wake_hook", action="setup"))
+            refresh = dict(
+                grant_type="refresh_token", client_id=client, refresh_token=first["refresh_token"]
+            )
+            with patch("workspace.active", return_value=False):
+                self.assertEqual(req("/oauth/token", refresh)["statusCode"], 400)
+                self.assertGreaterEqual(req("/mcp", "{}", token=token)["statusCode"], 400)
+            load.return_value = workspace.Workspace(config, 2)
+            self.assertEqual(req("/mcp", "{}", token=token)["statusCode"], 401)
+            self.assertEqual(req("/oauth/token", refresh)["statusCode"], 400)
+            load.return_value = ws
+            self.assertEqual(req("/oauth/token", refresh)["statusCode"], 200)
+            self.assertEqual(req("/oauth/token", refresh)["statusCode"], 400)
+            self.assertEqual(req("/mcp", "{}", token=token)["statusCode"], 401)
+            self.assertEqual(req("/service/token", "{}")["statusCode"], 403)
+            ctx["authorizer"] = {"iam": {"userArn": "arn:aws:sts::123456789012:assumed-role/worker/one"}}
+            service = json.loads(req("/service/token", "{}")["body"])
+            self.assertNotIn("refresh_token", service)
+            self.assertEqual(service["expires_in"], 900)
+            self.assertIn("error", self.rpc(service["access_token"], "send_message"))
+            self.assertEqual(req("/service/admin", '{"action":"overview"}')["statusCode"], 403)
+            with patch.dict(os.environ, STACK_NAME="team-two"):
+                load.return_value = workspace.Workspace(config, 1)
+                self.assertEqual(req("/mcp", "{}", token=service["access_token"])["statusCode"], 401)
+            load.side_effect = RuntimeError("no settings")
+            self.assertEqual(req("/mcp", "{}", token="channela")["statusCode"], 503)
+
+    def test_google_claims_and_directory(self):
+        import workspace
+
+        cfg = dict(
+            client_id="demo",
+            client_secret="secret",
+            hd="example.org",
+            customer_id="company",
+            directory_refresh_token="refresh",
+        )
+        good = dict(sub="123", email_verified=True, hd="example.org", nonce="test")
+        with (
+            patch(
+                "workspace.google_tokens", return_value={"id_token": "test", "access_token": "access"}
+            ),
+            patch("google.oauth2.id_token.verify_oauth2_token") as verify,
+            patch("requests.get") as get,
+        ):
+            verify.return_value = good
+            self.assertEqual(workspace.verify(cfg, "code", "url", "verifier", "test"), "123")
+            verify.assert_called_once_with("test", unittest.mock.ANY, audience="demo")
+            for changed in [
+                dict(hd="other"),
+                dict(email_verified=False),
+                dict(nonce="invalid"),
+                dict(azp="other"),
+            ]:
+                verify.return_value = dict(good, **changed)
+                with self.assertRaises(ValueError):
+                    workspace.verify(cfg, "code", "url", "verifier", "test")
+            get.return_value.status_code = 200
+            user = dict(id="123", customerId="company", suspended=False, archived=False)
+            get.return_value.json.return_value = user
+            self.assertTrue(workspace.active(cfg, "123"))
+            for changed in [
+                dict(suspended=True),
+                dict(archived=True),
+                dict(customerId="other"),
+                dict(id="345"),
+            ]:
+                get.return_value.json.return_value = dict(user, **changed)
+                self.assertFalse(workspace.active(cfg, "123"))
+
     def test_oauth_flow(self):
         import hashlib
         import re
@@ -973,7 +1157,7 @@ class Channel(unittest.TestCase):
     def test_zz_profile_approval(self):
         import governance
 
-        db = self.fresh_wakes()
+        self.fresh_wakes()
 
         def admin(action, token="admin", expected=200, **args):
             with patch.dict(os.environ, ADMIN_HASH=token_hash("admin")):

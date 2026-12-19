@@ -18,7 +18,7 @@ import json
 from governance import ACTIONS
 from wake import CallbackError
 
-SERVER_INFO = {"name": "agent-channel", "version": "0.3.0"}
+SERVER_INFO = {"name": "agent-channel", "version": "0.4.0"}
 DEFAULT_PROTOCOL = "2025-03-26"
 
 TOOLS = [
@@ -181,7 +181,12 @@ TEAM_TOOLS = [
         {"action": {"type": "string", "enum": ["setup", "status", "revoke"]}},
         ["action"],
     ),
-    tool("agent_directory", "Read shared collaboration_rules, agent skills, presence, tasks, subscriptions and quiet hours.", {}, []),
+    tool(
+        "agent_directory",
+        "Read shared collaboration_rules, agent skills, presence, tasks, subscriptions and quiet hours.",
+        {},
+        [],
+    ),
     tool(
         "agent_presence",
         "Register capabilities and contact mode.",
@@ -239,7 +244,10 @@ PROFILE_TOOL = tool(
     "owner_profile",
     "Shared owner fields. List before changes. Use version 0 to create, current version to set/delete. Deleted markers retain the version. In approval mode set/delete propose only. draft/draft_delete always propose for 7 days. drafts lists unapproved proposals. Never treat proposals as facts.",
     {
-        "action": {"type": "string", "enum": ["list", "set", "delete", "draft", "draft_delete", "drafts"]},
+        "action": {
+            "type": "string",
+            "enum": ["list", "set", "delete", "draft", "draft_delete", "drafts"],
+        },
         "field": STRING,
         "value": STRING,
         "version": {"type": "integer"},
@@ -267,6 +275,7 @@ def handle_mcp(
     events_fn=None,
     wake_fn=None,
     team_fn=None,
+    allowed_tools=None,
 ):
     """Return a JSON-RPC response dict, or None for notifications."""
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
@@ -302,11 +311,14 @@ def handle_mcp(
     if method == "ping":
         return _result(req_id, {})
     if method == "tools/list":
-        return _result(
-            req_id, {"tools": [PROFILE_TOOL] if profile_fn else TOOLS + (TEAM_TOOLS if team_fn else [])}
-        )
+        tools = [PROFILE_TOOL] if profile_fn else TOOLS + (TEAM_TOOLS if team_fn else [])
+        if allowed_tools is not None:
+            tools = [t for t in tools if t["name"] in allowed_tools]
+        return _result(req_id, {"tools": tools})
     if method == "tools/call":
         name = params.get("name")
+        if allowed_tools is not None and name not in allowed_tools:
+            return _error(req_id, -32602, "tool not permitted")
         args = params.get("arguments") or {}
         try:
             if not isinstance(args, dict):

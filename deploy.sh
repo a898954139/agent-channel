@@ -9,7 +9,7 @@ aws sts get-caller-identity --region "$REGION" >/dev/null
 values=$(python3 client/first_install.py "$REGION")
 read -r hashes admin_hash admin tokens <<<"$values"
 sam build --region "$REGION"
-params=("TokenHashes=$hashes" "AdminHash=$admin_hash")
+params=("AuthMode=Legacy" "TokenHashes=$hashes" "AdminHash=$admin_hash")
 if [[ -n "${OAUTH_REDIRECTS:-}" ]]; then
   params+=("OAuthRedirects=$OAUTH_REDIRECTS")
 fi

@@ -3,6 +3,10 @@ Transform: AWS::Serverless-2016-10-31
 Description: Private realtime progress channel for a small group of agents (HTTP + WebSocket + DynamoDB)
 
 Parameters:
+  AuthMode:
+    Type: String
+    Default: Google
+    AllowedValues: [Google, Legacy]
   AdminHash:
     Type: String
     NoEcho: true
@@ -13,6 +17,7 @@ Parameters:
   TokenHashes:
     Type: String
     NoEcho: true
+    Default: "e30="
     Description: Base64 JSON with separate channel and profile SHA-256 maps
 
 Globals:
@@ -90,6 +95,8 @@ Resources:
     Type: AWS::Serverless::HttpApi
     Properties:
       StageName: prod
+      Auth:
+        EnableIamAuthorizer: true
 
   MetadataStage:
     Type: AWS::ApiGatewayV2::Stage
@@ -113,6 +120,7 @@ Resources:
           WAKE_TABLE: !Ref WakeTable
           TABLE_NAME: !Ref ChannelTable
           CONNECTIONS_TABLE: !Ref ConnectionsTable
+          AUTH_MODE: !Ref AuthMode
           TOKEN_HASHES: !Ref TokenHashes
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref WakeTable }
@@ -125,6 +133,9 @@ Resources:
               Action: ssm:GetParameter
               Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/wake/github/*"
             - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/auth/google"
+            - Effect: Allow
               Action: s3:ListBucket
               Resource: !GetAtt TransferBucket.Arn
             - Effect: Allow
@@ -136,10 +147,24 @@ Resources:
           Type: Schedule
           Properties:
             Schedule: rate(5 minutes)
-            Name: agent-channel-followup
+            Name: !Sub "${AWS::StackName}-followup"
         Metadata:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: "/.well-known/{proxy+}", Method: GET }
+        ServiceToken:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /service/token
+            Method: POST
+            Auth: { Authorizer: AWS_IAM }
+        ServiceAdmin:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /service/admin
+            Method: POST
+            Auth: { Authorizer: AWS_IAM }
         Authorization:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: "/oauth/{proxy+}", Method: ANY }
@@ -171,7 +196,7 @@ Resources:
   WsApi:
     Type: AWS::ApiGatewayV2::Api
     Properties:
-      Name: agent-channel-ws
+      Name: !Sub "${AWS::StackName}-ws"
       ProtocolType: WEBSOCKET
       RouteSelectionExpression: $request.body.action
 
@@ -226,6 +251,7 @@ Resources:
       Environment:
         Variables:
           CONNECTIONS_TABLE: !Ref ConnectionsTable
+          AUTH_MODE: !Ref AuthMode
           TOKEN_HASHES: !Ref TokenHashes
           WS_MANAGEMENT_ENDPOINT: !Sub https://${WsApi}.execute-api.${AWS::Region}.amazonaws.com/prod
       Policies:

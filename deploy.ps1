@@ -20,7 +20,7 @@ foreach($entry in $tokens){
 }
 sam build --region $Region
 if ($LASTEXITCODE) { throw "SAM build failed" }
-$params=@("TokenHashes=$hashes","AdminHash=$adminHash")
+$params=@("AuthMode=Legacy", "TokenHashes=$hashes","AdminHash=$adminHash")
 if($env:OAUTH_REDIRECTS){ $params+="OAuthRedirects=$env:OAUTH_REDIRECTS" }
 sam deploy --region $Region --stack-name agent-channel --resolve-s3 --capabilities CAPABILITY_IAM --parameter-overrides $params
 if ($LASTEXITCODE) { throw "SAM deploy failed" }

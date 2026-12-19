@@ -26,6 +26,8 @@ def _plain(image: dict) -> dict:
 
 
 def handler(event, _context):
+    if os.getenv("AUTH_MODE","Legacy")!="Legacy":
+        return {"pushed":0}
     messages = []
     for record in event.get("Records") or []:
         if record.get("eventName") != "INSERT":

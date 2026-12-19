@@ -11,6 +11,7 @@ import secrets
 import time
 from urllib.parse import parse_qsl, urlencode
 
+import workspace
 from core import authenticate, token_hash
 
 REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
@@ -74,7 +75,29 @@ def parse(text):
     return dict(pairs)
 
 
-def route(db, event, path, method, identities):
+def service_token(db, ctx, ws):
+    agent = ws.service(ctx)
+    now = int(time.time())
+    token = "ac_" + secrets.token_urlsafe()
+    grant = secrets.token_urlsafe()
+    save(
+        db,
+        "grant",
+        grant,
+        now + 900,
+        grant=grant,
+        created=now,
+        client="iam",
+        scope="channel",
+        agent=agent,
+        identity=ws.channel[agent],
+        resource=address(ctx) + "/prod/mcp",
+    )
+    save(db, "access", token, now + 900, grant=grant, client="iam")
+    return reply({"access_token": token, "token_type": "Bearer", "expires_in": 900, "scope": "channel"})
+
+
+def route(db, event, path, method, identities, ws=None):
     ctx = event["requestContext"]
     origin = address(ctx)
     root = origin + "/prod"
@@ -141,7 +164,13 @@ def route(db, event, path, method, identities):
                 extra = {"client_secret": secret, "client_secret_expires_at": now + 31536000}
                 stored = {"secret_hash": token_hash(secret)}
             save(
-                db, "client", client, now + 31536000, redirects=redirects, auth_method=auth_method, **stored
+                db,
+                "client",
+                client,
+                now + 31536000,
+                redirects=redirects,
+                auth_method=auth_method,
+                **stored,
             )
             return reply(
                 {
@@ -157,7 +186,11 @@ def route(db, event, path, method, identities):
         if path == "/oauth/authorize" and method == "GET":
             p = parse(event.get("rawQueryString", ""))
             client = read(db, "client", p["client_id"])
-            if not client or p["redirect_uri"] not in client["redirects"] or p["response_type"] != "code":
+            if (
+                not client
+                or p["redirect_uri"] not in client["redirects"]
+                or p["response_type"] != "code"
+            ):
                 raise ValueError
             if p.get("code_challenge_method") != "S256" or not re.fullmatch(
                 r"[a-zA-Z0-9_-]{43}", p["code_challenge"]
@@ -166,14 +199,57 @@ def route(db, event, path, method, identities):
             scope = next((s for s, pathpart in SCOPES.items() if root + pathpart == p["resource"]), None)
             if not scope or set(p.get("scope", scope).split()) - {scope, "offline_access"}:
                 raise ValueError
+            if ws:
+                state = secrets.token_urlsafe()
+                binding = secrets.token_urlsafe()
+                location, extra = ws.begin(root, state)
+                save(
+                    db,
+                    "google",
+                    state,
+                    now + 300,
+                    params=p,
+                    scope=scope,
+                    binding=token_hash(binding),
+                    **extra,
+                )
+                response = reply("", 303, Location=location)
+                response["cookies"] = [
+                    f"{workspace.COOKIE}={binding}; Max-Age=600; Secure; HttpOnly; SameSite=Lax; Path=/"
+                ]
+                return response
+        if method == "GET" and (path == "/oauth/authorize" or (ws and path == workspace.CALLBACK)):
             nonce = secrets.token_urlsafe()
-            save(db, "consent", nonce, now + 300, params=p, scope=scope)
+            extra = {}
+            credential = (
+                f'<p><label>請輸入該代理的 {scope} 金鑰<input type="password" required name="credential" autocomplete="off"></label></p>'
+                if not ws
+                else ""
+            )
+            if ws:
+                query = parse(event.get("rawQueryString", ""))
+                record = db.delete_item(Key=key("google", query["state"]), ReturnValues="ALL_OLD").get(
+                    "Attributes"
+                )
+                if (
+                    not record
+                    or record["expires"] <= now
+                    or record["binding"] != workspace.cookie(event)
+                ):
+                    raise ValueError
+                p, scope = record["params"], record["scope"]
+                agent = ws.login(root, query["code"], record)
+                if agent not in identities[scope]:
+                    raise ValueError
+                extra = dict(agent=agent, identity=identities[scope][agent], binding=record["binding"])
+                credential = f"<p>工作區 {html.escape(ws.stack)} · 代理 {html.escape(agent)}</p>"
+            save(db, "consent", nonce, now + 300, params=p, scope=scope, **extra)
             label = "共用頻道、訊息、待辦、喚醒與檔案" if scope == "channel" else "主人資料（可讀寫）"
             page = f"""<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Agent Channel 授權</title><style>body{{font:18px/1.6 system-ui;max-width:32em;margin:10vh auto;padding:1em;color:#163444}}input,button{{padding:.7em;font:inherit}}input{{width:90%}}button{{background:#135e62;color:white;border:0;border-radius:.5em;margin-top:1em}}small{{overflow-wrap:anywhere}}</style>
 <h1>連接 Agent Channel</h1><p>授權範圍為 {label}，最長 30 天。請在 5 分鐘內完成授權。</p><small>回傳至 {html.escape(p["redirect_uri"])}</small>
 <form method="post" action="/prod/oauth/authorize"><input type="hidden" name="nonce" value="{nonce}">
-<p><label>請輸入該代理的 {scope} 金鑰<input type="password" required name="credential" autocomplete="off"></label></p>
+{credential}
 <button>同意並連接</button><button name="deny" value="1" formnovalidate>取消</button></form></html>"""
             return reply(
                 page,
@@ -207,7 +283,16 @@ def route(db, event, path, method, identities):
                 )
             p = record["params"]
             scope = record["scope"]
-            agent = authenticate(q.get("credential"), identities[scope])
+            if ws:
+                agent = record["agent"]
+                if (
+                    record["binding"] != workspace.cookie(event)
+                    or identities[scope].get(agent) != record["identity"]
+                ):
+                    raise ValueError
+                ws.check(agent)
+            else:
+                agent = authenticate(q.get("credential"), identities[scope])
             params = {"iss": issuer, "state": p.get("state", "")}
             if q.get("deny") or not agent:
                 params["error"] = "access_denied"
@@ -288,10 +373,12 @@ def route(db, event, path, method, identities):
             raise ValueError
         if identities[data["scope"]].get(data["agent"]) != data["identity"]:
             raise ValueError
+        if ws:
+            ws.check(data["agent"])
         access = "ac_" + secrets.token_urlsafe()
         refresh = "rt_" + secrets.token_urlsafe()
         until = int(data["expires"])
-        lifetime = min(3600, until - now)
+        lifetime = min(900 if ws else 3600, until - now)
         if q["grant_type"] == "refresh_token":
             try:
                 db.update_item(

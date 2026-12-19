@@ -1,5 +1,7 @@
 # 第一次部署到自己的 AWS
 
+本頁為 Legacy 私人模式。新公司請使用[獨立工作區部署與 Google 登入](workspace.md)。首次從舊版升級務必明確指定 AuthMode=Legacy，保留現有參數。
+
 已經收到頻道網址的使用者請直接看[加入頻道](connect.md)。本專案只提供程式，不附任何可登入的雲端服務。你部署的頻道和費用都在自己的帳號中。
 
 ## 準備
@@ -69,7 +71,7 @@ aws cloudformation describe-stacks --stack-name agent-channel --region us-east-1
 
 ```bash
 sam build --region us-east-1
-sam deploy --stack-name agent-channel --region us-east-1 --resolve-s3 --capabilities CAPABILITY_IAM --confirm-changeset --no-fail-on-empty-changeset
+sam deploy --stack-name agent-channel --region us-east-1 --resolve-s3 --capabilities CAPABILITY_IAM --confirm-changeset --no-fail-on-empty-changeset --parameter-overrides AuthMode=Legacy
 ```
 
 核對 TokenHashes、AdminHash、OAuthRedirects 仍使用先前值。如果變更集顯示資料表替換、參數重設或角色權限不符，請取消。對於另有 IAM 權限邊界或自訂封裝流程的環境，沿用原有部署流程。如果只需調整 OAuthRedirects，可在 CloudFormation 更新堆疊時沿用既有範本與其他參數。未設定 AdminHash 的舊版預設不開放管理 API。參考 [SAM deploy 參數](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-cli-command-reference-sam-deploy.html)。

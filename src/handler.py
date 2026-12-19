@@ -28,6 +28,7 @@ import governance
 import oauth
 import team
 import wake_hook
+import workspace
 from core import (
     MAX_TEXT,
     TASK_ID_RE,
@@ -211,7 +212,11 @@ def _report(agent: str, payload: dict) -> dict:
                         }
                     }
                 )
-            elif mentions and payload.get("notify", True) and not team.policy(WAKES, "@global").get("paused"):
+            elif (
+                mentions
+                and payload.get("notify", True)
+                and not team.policy(WAKES, "@global").get("paused")
+            ):
                 for recipient in dict.fromkeys(mentions):
                     if recipient == agent:
                         continue
@@ -355,7 +360,9 @@ def owner_profile(agent, args):
     if action == "list":
         items, kwargs = [], {}
         while True:
-            page = TABLE.query(KeyConditionExpression=Key("PK").eq("PROFILE"), ConsistentRead=True, **kwargs)
+            page = TABLE.query(
+                KeyConditionExpression=Key("PK").eq("PROFILE"), ConsistentRead=True, **kwargs
+            )
             items.extend(_public(i) for i in page["Items"])
             if "LastEvaluatedKey" not in page:
                 return {"fields": items, "mode": governance.mode(WAKES)}
@@ -410,7 +417,9 @@ def team_call(agent, name, args):
     if name == "handoff":
         if args.get("key"):
             team.attach(
-                agent, args.get("recipient") if isinstance(args.get("recipient"), str) else "", args["key"]
+                agent,
+                args.get("recipient") if isinstance(args.get("recipient"), str) else "",
+                args["key"],
             )
             from botocore.exceptions import ClientError
 
@@ -432,7 +441,9 @@ def team_call(agent, name, args):
         page = feed(args.get("since", ""))
         messages = []
         for item in page:
-            if args.get("thread") and args["thread"] != item.get("thread", item.get("task_id", "general")):
+            if args.get("thread") and args["thread"] != item.get(
+                "thread", item.get("task_id", "general")
+            ):
                 continue
             if args.get("mentions_only") and agent not in item.get("mentions", []):
                 continue
@@ -449,14 +460,42 @@ def files(agent, args):
     result = transfer(agent, args, TOKEN_HASHES)
     if args["action"] == "upload":
         team.daily(
-            WAKES, agent, "upload_bytes", args["size"], team.policy(WAKES, agent).get("daily_upload_bytes")
+            WAKES,
+            agent,
+            "upload_bytes",
+            args["size"],
+            team.policy(WAKES, agent).get("daily_upload_bytes"),
         )
     return result
 
 
 def handler(event, _context):
+    if not workspace.enabled():
+        return dispatch(event, None, {})
+    audit = {"workspace": os.getenv("STACK_NAME"), "status": 503}
+    try:
+        ws = workspace.load()
+        result = dispatch(event, ws, audit)
+        audit["status"] = result.get("statusCode", 200)
+        return result
+    except (KeyError, ValueError, TypeError, AttributeError):
+        audit["status"] = 403
+        return _resp(403, {"error": "access_denied"})
+    except Exception as exc:
+        audit["failure"] = type(exc).__name__
+        if event.get("source") == "aws.events":
+            raise
+        return _resp(503, {"error": "workspace_unavailable"})
+    finally:
+        print(json.dumps(audit))
+
+
+def dispatch(event, ws, audit):
     global TOKEN_HASHES, PROFILE_HASHES
-    TOKEN_HASHES, PROFILE_HASHES, _ = registry(CONNECTIONS, os.environ["TOKEN_HASHES"])
+    if ws:
+        TOKEN_HASHES, PROFILE_HASHES = ws.channel, ws.profile
+    else:
+        TOKEN_HASHES, PROFILE_HASHES, _ = registry(CONNECTIONS, os.environ["TOKEN_HASHES"])
     if event.get("source") == "aws.events" and "requestContext" not in event:
         tick(WAKES, TOKEN_HASHES)
         return {"ok": True}
@@ -465,6 +504,8 @@ def handler(event, _context):
 
     # --- WebSocket lifecycle ---
     if route in ("$connect", "$disconnect", "$default"):
+        if ws:
+            return _resp(403, {"error": "use_oauth"})
         conn_id = ctx.get("connectionId")
         if route == "$connect":
             agent = authenticate(_bearer(event), TOKEN_HASHES)
@@ -500,11 +541,51 @@ def handler(event, _context):
         path = path[len(stage) + 1 :]
     if stage == "$default" and not path.startswith("/.well-known/"):
         return _resp(404, {"error": "unknown path"})
+    if ws:
+        audit["route"] = route
+        audit["request"] = ctx.get("requestId")
+        if path == "/service/token" and method == "POST":
+            audit["agent"] = ws.service(ctx)
+            return oauth.service_token(WAKES, ctx, ws)
+        if path == "/service/admin" and method == "POST":
+            admin = ws.service(ctx)
+            if ws.members[admin][2].get("admin") is not True:
+                raise ValueError
+            audit["agent"] = admin
+            action = json.loads(event["body"])
+            audit["operation"] = (
+                action.get("action")
+                if action.get("action")
+                in (
+                    "revoke",
+                    "rules",
+                    "policy",
+                    "overview",
+                    "answer",
+                    "profile_mode",
+                    "profile_pending",
+                    "profile_decide",
+                    "resume",
+                    "pause",
+                )
+                else "unknown"
+            )
+            if audit["operation"] == "unknown":
+                raise ValueError
+            if action["action"].startswith("profile_"):
+                return _resp(200, governance.administer(WAKES, TABLE, action))
+            if action["action"] == "answer":
+                return _resp(200, team.decision(WAKES, "@owner", action, TOKEN_HASHES))
+            return _resp(200, team.admin(WAKES, TOKEN_HASHES, action))
+        if not path.startswith(("/.well-known/", "/oauth/")) and path not in ("/mcp", "/owner/mcp"):
+            return _resp(403, {"error": "use_mcp"})
     if path.startswith(("/.well-known/", "/oauth/")):
-        return oauth.route(WAKES, event, path, method, {"channel": TOKEN_HASHES, "profile": PROFILE_HASHES})
+        return oauth.route(
+            WAKES, event, path, method, {"channel": TOKEN_HASHES, "profile": PROFILE_HASHES}, ws
+        )
     raw = _bearer(event)
     try:
-        if method == "POST" and path == "/mcp" and raw and raw.startswith("wh."):
+        if not ws and method == "POST" and path == "/mcp" and raw and raw.startswith("wh."):
             payload = json.loads(event.get("body") or "{}")
             if payload != {"jsonrpc": "2.0", "id": 1, "method": "wake/signal"}:
                 return _resp(403, {"error": "signal only"})
@@ -526,8 +607,8 @@ def handler(event, _context):
             if action.get("action") == "answer":
                 return _resp(200, team.decision(WAKES, "@owner", action, TOKEN_HASHES))
             return _resp(200, team.admin(WAKES, TOKEN_HASHES, action))
-        agent = authenticate(raw, TOKEN_HASHES) if path != "/owner/mcp" else None
-        profile_agent = authenticate(raw, PROFILE_HASHES)
+        agent = authenticate(raw, TOKEN_HASHES) if not ws and path != "/owner/mcp" else None
+        profile_agent = None if ws else authenticate(raw, PROFILE_HASHES)
         grant = None
         if (
             path in ("/mcp", "/owner/mcp")
@@ -546,15 +627,41 @@ def handler(event, _context):
         if method == "POST" and path in ("/mcp", "/owner/mcp"):
             # Remote MCP endpoint: both agents connect as MCP clients
             # with their own bearer token; identity comes from the token.
+            payload = json.loads(event.get("body") or "{}")
+            allowed = None
+            if ws:
+                actor = agent or profile_agent
+                audit["agent"] = actor
+                try:
+                    ws.check(actor)
+                except ValueError:
+                    return _resp(403, {"error": "access_denied"})
+                allowed = (
+                    ["owner_profile"]
+                    if profile_agent
+                    else [t for t in ws.tools(actor) if t not in ("wake_hook", "owner_profile")]
+                )
+                operation = payload.get("method")
+                if operation == "tools/call":
+                    tool = payload.get("params", {}).get("name")
+                    audit["tool"] = tool if tool in allowed else "denied"
+                audit["operation"] = (
+                    operation
+                    if operation
+                    in ("initialize", "tools/list", "tools/call", "ping", "notifications/initialized")
+                    else "unknown"
+                )
             result = handle_mcp(
-                json.loads(event.get("body") or "{}"),
+                payload,
                 agent or profile_agent,
                 report,
                 list_tasks,
                 feed,
                 owner_profile if profile_agent else None,
                 lambda args: files(agent, args),
-                lambda method, params: subscription(
+                None
+                if ws
+                else lambda method, params: subscription(
                     WAKES, agent, method, params, TOKEN_HASHES[agent], grant and grant["grant"]
                 ),
                 lambda name, args: wake(WAKES, TOKEN_HASHES, agent, name, args),
@@ -563,7 +670,10 @@ def handler(event, _context):
                     if name == "wake_hook"
                     else team_call(agent, name, args)
                 ),
+                allowed_tools=allowed,
             )
+            if ws and result:
+                audit["success"] = "error" not in result and not result.get("result", {}).get("isError")
             if result is None:  # notification, no response body
                 return {"statusCode": 202, "body": ""}
             return _resp(200, result)
