@@ -243,6 +243,11 @@ def decision(db, agent, args, agents):
 
 
 # Generic starter policy. Owner overrides live only in this deployment.
+WORKFLOW_RULES = (
+    "接單前查 wake_inbox，ack_wake 依實際啟動方式填 source，無法確認就省略。只有平台 Hook 事件提供的 hook_batch 可隨接單回傳。",
+    "依授權在原串用 reply_to_wake 回覆後再 finish_wake。結束喚醒與任務驗收分開記錄。",
+    "有驗收契約的任務須由執行者依目前版本 submit 並附證據。僅指定的獨立驗收者可 approve 或 reject，退件需說明原因。",
+)
 DEFAULT_RULES = (
     "交辦時列出負責人、預期產出和期限。",
     "只有被點名的成員需要回覆。",
@@ -251,6 +256,7 @@ DEFAULT_RULES = (
     "依 wake_id 去重，重試時沿用原識別碼。",
     "每件工作指定一位成員向主人彙報。",
     "重大外部操作須先取得主人授權。",
+    *WORKFLOW_RULES,
 )
 
 
@@ -283,6 +289,16 @@ def replace_rules(db, args):
 def admin(db, agents, args):
     action = args.get("action")
     if action == "rules":
+        if "append_workflow" in args:
+            if args["append_workflow"] is not True or "items" in args:
+                raise ValueError("append_workflow requires true without items")
+            existing = collaboration_rules(db)
+            if type(args.get("version")) is not int or args["version"] != existing["version"]:
+                raise ValueError("read current rule version before appending")
+            additions = [rule for rule in WORKFLOW_RULES if rule not in existing["items"]]
+            if not additions:
+                return existing
+            return replace_rules(db, {"version": args["version"], "items": existing["items"] + additions})
         return collaboration_rules(db) if "items" not in args else replace_rules(db, args)
     if action == "overview":
         grants = [

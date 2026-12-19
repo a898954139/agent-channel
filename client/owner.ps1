@@ -2,7 +2,7 @@
 param(
  [ValidateSet('overview','profile_mode','profile_pending','profile_decide','rules','answer','pause','resume','revoke','policy','add','disable','enable','list')][string]$Action='overview',
  [ValidateSet('direct','approval')][string]$Mode, [string]$Id, [string]$Answer, [ValidateSet('approved','rejected','answered')][string]$Status='answered',
- [string[]]$Rules, [long]$Version=-1,
+ [switch]$AppendWorkflow, [string[]]$Rules, [long]$Version=-1,
  [string]$Grant, [string]$Agent, [hashtable]$Policy=@{}
 )
 $ErrorActionPreference='Stop'
@@ -61,7 +61,10 @@ try {
    'profile_pending' {@{action='profile_pending'}}
    'profile_decide' {@{action='profile_decide';id=$Id;status=$Status}}
    'rules' {
-     if($PSBoundParameters.ContainsKey('Rules')){
+     if($AppendWorkflow){
+       if($Version -lt 0 -or $PSBoundParameters.ContainsKey('Rules')){throw 'Use -Version without -Rules'}
+       @{action='rules';version=$Version;append_workflow=$true}
+     } elseif($PSBoundParameters.ContainsKey('Rules')){
        if($Version -lt 0){throw 'Read rules first and pass -Version'}
        @{action='rules';version=$Version;items=$Rules}
      } else {@{action='rules'}}

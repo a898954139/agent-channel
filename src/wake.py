@@ -6,6 +6,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import re
 import secrets
 import socket
 import ssl
@@ -22,6 +23,7 @@ from core import TASK_ID_RE, now_iso
 
 EVENT = "agent.wake"
 FIELDS = ("wake_id", "sender", "recipient")
+ACK_SOURCES = ("unknown", "hook", "schedule", "events", "github", "manual", "email")
 DEFINITION = {
     "name": EVENT,
     "description": "A peer requests this agent's attention. Check the wake inbox.",
@@ -276,14 +278,32 @@ def wake(table, agents, agent, name, args, *, notice=None):
             "allow", agents
         ):
             raise ValueError("sender no longer permitted")
-        result = table.update_item(
-            Key=key,
-            UpdateExpression="SET started = if_not_exists(started, :t)",
-            ExpressionAttributeValues={":t": now_iso()},
-            ReturnValues="ALL_NEW",
-        )["Attributes"]
+        source = args.get("source", "unknown")
+        batch = args.get("hook_batch")
+        if source not in ACK_SOURCES:
+            raise ValueError("invalid acknowledgement source")
+        evidence = "unknown" if source == "unknown" else "reported"
+        if batch is not None:
+            if source != "hook" or not isinstance(batch, str) or not re.fullmatch(r"[0-9a-f]{32}", batch):
+                raise ValueError("hook_batch requires hook and a 32-character batch")
+            if hmac.compare_digest(item.get("hook_digest", ""), hashlib.sha256(batch.encode()).hexdigest()):
+                evidence = "batch_matched"
+        # One winner owns both timestamp and attribution. Never backfill a legacy ack.
+        try:
+            result = table.update_item(
+                Key=key,
+                ConditionExpression="attribute_exists(PK) AND attribute_not_exists(started) AND #e > :now",
+                ExpressionAttributeNames={"#e": "expires"},
+                UpdateExpression="SET started=:t, ack_source=:src, source_evidence=:proof",
+                ExpressionAttributeValues={":t": now_iso(), ":src": source, ":proof": evidence, ":now": now},
+                ReturnValues="ALL_NEW",
+            )["Attributes"]
+        except table.meta.client.exceptions.ConditionalCheckFailedException:
+            result = team.get(table, key["PK"], key["SK"])
+            if not result.get("started") or result["expires"] <= now:
+                raise ValueError("wake unavailable") from None
         result["collaboration_rules"] = team.collaboration_rules(table)
-        if item.get("finished"):
+        if result.get("finished"):
             return public(result)
         for person in (item["sender"], "@owner"):
             table.delete_item(Key={"PK": "ALERT#" + person, "SK": recipient + "#" + wake_id})
@@ -569,7 +589,21 @@ def deliver(table, agents, item):
 
 
 def public(item):
-    return {k: v for k, v in item.items() if k not in ("PK", "SK", "expires", "update_ids")}
+    hidden = ("PK", "SK", "expires", "update_ids", "hook_digest")
+    row = {k: v for k, v in item.items() if k not in hidden}
+    if not item:
+        return row
+    row["progress"] = (
+        "finished" if item.get("finished") else "replied" if item.get("reply_cursor")
+        else "started" if item.get("started") else "pending"
+    )
+    row["transport_delivery"] = item.get("delivery", "unknown")
+    if item.get("started"):
+        row.setdefault("ack_source", "unknown")
+        row.setdefault("source_evidence", "unknown")
+        if row["transport_delivery"] == "queued":
+            row["delivery"] = "acknowledged"
+    return row
 
 
 def alert(table, item, person, kind):

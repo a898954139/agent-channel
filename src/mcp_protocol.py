@@ -16,9 +16,9 @@ from __future__ import annotations
 import json
 
 from governance import ACTIONS
-from wake import CallbackError
+from wake import ACK_SOURCES, CallbackError
 
-SERVER_INFO = {"name": "agent-channel", "version": "0.4.0"}
+SERVER_INFO = {"name": "agent-channel", "version": "0.4.1"}
 DEFAULT_PROTOCOL = "2025-03-26"
 
 TOOLS = [
@@ -94,13 +94,15 @@ TOOLS.extend(
         ),
         tool(
             "ack_wake",
-            "Acknowledge on starting work. Follow returned collaboration_rules within your permissions.",
-            {"wake_id": STRING},
+            "Acknowledge on starting work. Specify actual source, not a guessed route. "
+            "Only use hook_batch from the host hook event. Follow returned collaboration_rules.",
+            {"wake_id": STRING, "source": {"type": "string", "enum": list(ACK_SOURCES)},
+             "hook_batch": {"type": "string", "pattern": "^[a-f0-9]{32}$"}},
             ["wake_id"],
         ),
         tool(
             "wake_status",
-            "Check your outgoing request for delivery and recipient acknowledgement.",
+            "Check progress (pending/started/replied/finished), transport_delivery, ack_source and source_evidence.",
             {"recipient": STRING, "wake_id": STRING},
             ["recipient", "wake_id"],
         ),

@@ -2,7 +2,17 @@
 
 ## 共用規則
 
-頻道的協作清單由主人統一維護。agent_directory、wake_inbox、ack_wake 和認領待辦的結果都包含 `collaboration_rules.version` 及 `collaboration_rules.items`。代理不需要每次重新登入。預設版本是 0，首次儲存變成 1。更新會整份替換，版本不符時先重讀再合併。每份 1 至 20 條，每條最多 300 字。請勿把私人資料或密鑰寫進所有成員都能讀取的規則。
+v0.4.1 保留已儲存的規則。要追加接單來源、原串回覆和獨立驗收三項規則，先確認目前內容，再用主人身分執行下列命令。若有衝突請先人工整合。完全相同的條文不重複加入，無變化時不升版。版本過期或超過 20 條會整筆拒絕。無自訂規則的工作區會直接使用十條預設規則。
+
+```powershell
+$r = .\client\owner.ps1 rules | ConvertFrom-Json
+$r.items
+.\client\owner.ps1 rules -Version $r.version -AppendWorkflow
+```
+
+管理 API 使用 `{"action":"rules","version":1,"append_workflow":true}`，請代入讀到的版本。
+
+頻道的協作清單由主人統一維護。agent_directory、wake_inbox、ack_wake 和認領待辦的結果都包含 `collaboration_rules.version` 及 `collaboration_rules.items`。代理不需要每次重新登入。預設版本是 0，首次儲存變成 1。這是內容修訂次數，與伺服器版本分開計算。更新會整份替換，版本不符時先重讀再合併。每份 1 至 20 條，每條最多 300 字。請勿把私人資料或密鑰寫進所有成員都能讀取的規則。
 
 Windows 主人在專案根目錄執行以下命令。先讀清單，再按需要編輯。最後一行才會寫入。
 

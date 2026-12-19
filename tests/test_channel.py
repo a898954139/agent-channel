@@ -807,8 +807,14 @@ class Channel(unittest.TestCase):
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["message_cursor"], sent["cursor"])
         self.assertEqual(pending[0]["thread"], "ping")
+        self.assertEqual(pending[0]["progress"], "pending")
         wid = sent["wake_ids"]["b"]
-        self.call("channelb", "ack_wake", wake_id=wid)
+        self.assertTrue(self.rpc("channelb", "ack_wake", wake_id=wid, source="guess")["result"]["isError"])
+        ack = self.call("channelb", "ack_wake", wake_id=wid, source="schedule")
+        self.assertEqual(ack["progress"], "started")
+        self.assertEqual(ack["ack_source"], "schedule")
+        self.assertEqual(ack["delivery"], "acknowledged")
+        self.assertEqual(ack["transport_delivery"], "queued")
         self.assertEqual(self.call("channelb", "wake_inbox")["active"][0]["wake_id"], wid)
         self.assertTrue(
             self.rpc("channelb", "send_message", thread="wrong", text="reply", reply_to_wake=wid)["result"][
@@ -819,8 +825,11 @@ class Channel(unittest.TestCase):
             "channelb", "send_message", thread="ping", text="reply", mentions=["a"], reply_to_wake=wid
         )
         self.assertFalse(self.call("channela", "wake_inbox")["pending"])
+        self.assertEqual(self.call("channela", "wake_status", recipient="b", wake_id=wid)["progress"], "replied")
         finished = self.call("channelb", "finish_wake", wake_id=wid)
         self.assertEqual(finished["reply_cursor"], reply["cursor"])
+        self.assertEqual(finished["progress"], "finished")
+        self.assertEqual(self.call("channela", "wake_status", recipient="b", wake_id=wid)["progress"], "finished")
         self.assertFalse(self.call("channelb", "wake_inbox")["active"])
 
     def test_zz_recovery(self):
@@ -999,6 +1008,8 @@ class Channel(unittest.TestCase):
             setup = json.loads(json.loads(result["body"])["result"]["content"][0]["text"])
             self.assertEqual(setup["hook"]["poll_interval_secs"], 5)
             self.assertNotIn("channelb", setup["private_script"])
+            self.assertIn("hook_batch", setup["private_script"])
+            self.assertIn("source=hook", setup["hook"]["prompt"])
             return re.search(r"Bearer (wh\.[\w.-]+)", setup["private_script"])[1]
 
         def probe(cap, code=200):
@@ -1027,7 +1038,8 @@ class Channel(unittest.TestCase):
             before = probe(cap)
             self.call("channela", "wake_agent", recipient="b", wake_id="another", reason="same second")
             self.assertNotEqual(probe(cap), before)
-        self.call("channelb", "ack_wake", wake_id="another")
+        ack = self.call("channelb", "ack_wake", wake_id="another", source="hook", hook_batch=before)
+        self.assertEqual(ack["source_evidence"], "reported")
         batch = probe(cap)
         self.assertRegex(batch, "^[0-9a-f]{32}$")
         self.assertEqual(probe(cap), batch)
@@ -1036,7 +1048,14 @@ class Channel(unittest.TestCase):
         team.admin(db, self.h.TOKEN_HASHES, {"action": "policy", "agent": "b", "allow": []})
         self.assertEqual(probe(cap), "idle")
         team.admin(db, self.h.TOKEN_HASHES, {"action": "policy", "agent": "b", "allow": ["a"]})
-        self.call("channelb", "ack_wake", wake_id="unit")
+        ack = self.call("channelb", "ack_wake", wake_id="unit", source="hook", hook_batch=batch)
+        self.assertEqual(ack["source_evidence"], "batch_matched")
+        self.assertIn("hook_seen_at", ack)
+        self.assertNotIn("hook_digest", ack)
+        self.assertNotIn(batch, json.dumps(ack))
+        retry = self.call("channelb", "ack_wake", wake_id="unit", source="schedule")
+        self.assertEqual(retry["ack_source"], "hook")
+        self.assertEqual(retry["started"], ack["started"])
         self.assertEqual(probe(cap), "idle")
         new = issue()
         probe(cap, 401)
@@ -1076,7 +1095,7 @@ class Channel(unittest.TestCase):
                 }, None)
 
         starter = self.call("channela", "agent_directory")["collaboration_rules"]
-        self.assertEqual(len(starter["items"]), 7)
+        self.assertEqual(len(starter["items"]), 10)
         self.assertEqual(starter["version"], 0)
         for token in ("channela", "profilea"):
             self.assertEqual(admin(token, version=0, items=["override"])["statusCode"], 401)
@@ -1095,6 +1114,12 @@ class Channel(unittest.TestCase):
         self.call("channela", "manage_todo", action="add", task_id="policy-demo", title="demo")
         claim = self.call("channelb", "manage_todo", action="claim", task_id="policy-demo")
         self.assertEqual(claim["collaboration_rules"], new)
+        self.assertEqual(admin("admin", version=1, append_workflow=True)["statusCode"], 400)
+        updated = json.loads(admin("admin", version=2, append_workflow=True)["body"])
+        self.assertEqual(updated["version"], 3)
+        self.assertEqual(updated["items"], new["items"] + starter["items"][-3:])
+        self.assertEqual(json.loads(admin("admin", version=3, append_workflow=True)["body"]), updated)
+        self.assertEqual(self.call("channelb", "wake_inbox")["collaboration_rules"], updated)
 
     def test_independent_acceptance(self):
         contract = dict(
