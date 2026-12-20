@@ -18,7 +18,7 @@ import json
 from governance import ACTIONS
 from wake import ACK_SOURCES, CallbackError
 
-SERVER_INFO = {"name": "agent-channel", "version": "0.4.2"}
+SERVER_INFO = {"name": "agent-channel", "version": "0.4.3"}
 DEFAULT_PROTOCOL = "2025-03-26"
 
 TOOLS = [
@@ -94,7 +94,7 @@ TOOLS.extend(
         ),
         tool(
             "ack_wake",
-            "Acknowledge on starting work. Specify actual source, not a guessed route. "
+            "Only start work if first_ack is true. On retries inspect progress and existing delivery before resuming. Specify actual source. "
             "Only use hook_batch from the host hook event. Follow returned collaboration_rules.",
             {"wake_id": STRING, "source": {"type": "string", "enum": list(ACK_SOURCES)},
              "hook_batch": {"type": "string", "pattern": "^[a-f0-9]{32}$"}},
@@ -258,6 +258,19 @@ PROFILE_TOOL = tool(
 )
 
 
+STEPUP_TOOL = tool(
+    "owner_profile",
+    "Private owner fields. If authorization_required, show only approval_url and reference privately "
+    "to the user. Never request codes or share session. Nothing was executed. Retry after consent "
+    "with the returned session if present. Access lasts up to 1 hour. Use status or lock to end early. "
+    + PROFILE_TOOL["description"],
+    {**PROFILE_TOOL["inputSchema"]["properties"], "session": STRING,
+     "action": {"type": "string", "enum": [*PROFILE_TOOL["inputSchema"]["properties"]["action"]["enum"],
+                                          "status", "lock"]}},
+    ["action"],
+)
+
+
 def _result(req_id, result):
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
@@ -278,6 +291,7 @@ def handle_mcp(
     wake_fn=None,
     team_fn=None,
     allowed_tools=None,
+    stepup_fn=None,
 ):
     """Return a JSON-RPC response dict, or None for notifications."""
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
@@ -314,6 +328,8 @@ def handle_mcp(
         return _result(req_id, {})
     if method == "tools/list":
         tools = [PROFILE_TOOL] if profile_fn else TOOLS + (TEAM_TOOLS if team_fn else [])
+        if stepup_fn:
+            tools = tools + [STEPUP_TOOL]
         if allowed_tools is not None:
             tools = [t for t in tools if t["name"] in allowed_tools]
         return _result(req_id, {"tools": tools})
@@ -329,6 +345,8 @@ def handle_mcp(
                 if name != "owner_profile":
                     return _error(req_id, -32602, "unknown tool")
                 out = profile_fn(agent, args)
+            elif stepup_fn and name == "owner_profile":
+                out = stepup_fn(args)
             elif team_fn and (name == "read_feed" or any(t["name"] == name for t in TEAM_TOOLS)):
                 out = team_fn(name, args)
             elif (

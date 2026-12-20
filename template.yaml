@@ -7,6 +7,11 @@ Parameters:
     Type: String
     Default: Google
     AllowedValues: [Google, Legacy]
+  ProfileAccess:
+    Type: String
+    Default: LegacyKeys
+    AllowedValues: [LegacyKeys, OneHour]
+    Description: OneHour replaces permanent profile credentials for Legacy channels
   AdminHash:
     Type: String
     NoEcho: true
@@ -121,6 +126,7 @@ Resources:
           TABLE_NAME: !Ref ChannelTable
           CONNECTIONS_TABLE: !Ref ConnectionsTable
           AUTH_MODE: !Ref AuthMode
+          PROFILE_ACCESS: !Ref ProfileAccess
           TOKEN_HASHES: !Ref TokenHashes
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref WakeTable }
@@ -128,7 +134,12 @@ Resources:
         - Statement:
             - Effect: Allow
               Action: dynamodb:ConditionCheckItem
-              Resource: !GetAtt WakeTable.Arn
+              Resource:
+                - !GetAtt WakeTable.Arn
+                - !GetAtt ConnectionsTable.Arn
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/auth/profile-totp"
             - Effect: Allow
               Action: ssm:GetParameter
               Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/wake/github/*"

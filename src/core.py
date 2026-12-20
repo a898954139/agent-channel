@@ -140,6 +140,8 @@ def membership(table, config, args):
         ):
             raise ValueError("new Google login required")
         members.setdefault(name, {})["disabled"] = action == "disable"
+        if action == "disable":
+            members[name]["profile_epoch"] = secrets.token_hex(16)
     else:
         raise ValueError("unknown agent or action")
     _save_registry(table, row, members, google)

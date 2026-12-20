@@ -353,6 +353,47 @@ class Channel(unittest.TestCase):
         self.assertEqual(len(first), 200)
         self.assertEqual(len(self.h.feed(first[-1]["cursor"])), 1)
 
+    def test_workspace_poll_resume(self):
+        import workspace
+
+        self.fresh_wakes()
+        self.enterContext(patch.object(self.h, "TOKEN_HASHES", self.h.TOKEN_HASHES))
+        self.enterContext(patch.object(self.h, "PROFILE_HASHES", self.h.PROFILE_HASHES))
+        self.enterContext(patch.dict(os.environ, AWS_REGION="us-east-1", STACK_NAME="example",
+                                     AUTH_MODE="Google", PROFILE_ACCESS="OneHour"))
+        cfg = dict(client_id="fake", client_secret="fixture", roles={
+            "123456789012:publisher": dict(agent="publisher", tools=["send_message", "wake_status"]),
+            "123456789012:worker": dict(agent="worker", tools=["wake_inbox", "ack_wake", "send_message",
+                                                               "finish_wake"]),
+        })
+        ws = workspace.Workspace(cfg, 1)
+        self.enterContext(patch("workspace.load", return_value=ws))
+
+        def login(role):
+            arn = f"arn:aws:sts::123456789012:assumed-role/{role}/job"
+            ctx = dict(apiId="test", http=dict(method="POST"), authorizer={"iam": {"userArn": arn}})
+            res = self.h.handler(dict(rawPath="/service/token", requestContext=ctx), None)
+            return json.loads(res["body"])["access_token"]
+
+        sender = login("publisher")
+        msg = self.call(sender, "send_message", text="check", mentions=["worker"], thread="poll-demo",
+                        request_id="poll-demo")
+        wid = msg["wake_ids"]["worker"]
+        worker = login("worker")
+        self.assertNotIn("owner_profile", [t["name"] for t in self.rpc(worker)["result"]["tools"]])
+        self.assertEqual(self.call(worker, "wake_inbox")["pending"][0]["wake_id"], wid)
+        self.assertTrue(self.call(worker, "ack_wake", wake_id=wid, source="schedule")["first_ack"])
+        worker = login("worker")
+        self.assertEqual(self.call(worker, "wake_inbox")["active"][0]["wake_id"], wid)
+        self.assertFalse(self.call(worker, "ack_wake", wake_id=wid, source="schedule")["first_ack"])
+        reply = self.call(worker, "send_message", text="ok", thread="poll-demo", reply_to_wake=wid)
+        worker = login("worker")
+        self.assertEqual(self.call(worker, "wake_inbox")["active"][0]["reply_cursor"], reply["cursor"])
+        self.call(worker, "finish_wake", wake_id=wid)
+        result = self.call(sender, "wake_status", recipient="worker", wake_id=wid)
+        self.assertEqual(result["progress"], "finished")
+        self.assertEqual(result["ack_source"], "schedule")
+
     def test_google_workspace(self):
         import hashlib
         import re
@@ -536,6 +577,183 @@ class Channel(unittest.TestCase):
             ]:
                 get.return_value.json.return_value = dict(user, **changed)
                 self.assertFalse(workspace.active(cfg, "123"))
+
+    def test_profile_stepup(self):
+        import oauth
+        import pyotp
+        import stepup
+        import team
+        import time
+        from urllib.parse import urlencode
+
+        db = self.h.WAKES
+        cfg = {"totp": pyotp.random_base32()}
+        self.enterContext(patch("stepup.settings", return_value=cfg["totp"]))
+        self.enterContext(patch.dict(os.environ, AWS_REGION="us-east-1", PROFILE_ACCESS="OneHour"))
+        clock = int(time.time())
+        timer = self.enterContext(patch("time.time", return_value=clock))
+        ctx = {"apiId": "test", "stage": "prod"}
+        origin = oauth.address(ctx)
+
+        def req(path, token="", data=None, query="", source=origin):
+            headers = {"origin": source, "authorization": "Bearer " + token,
+                       "content-type": "application/x-www-form-urlencoded"}
+            return self.h.handler(dict(requestContext=dict(ctx, http={"method": "GET" if data is None else "POST"}),
+                                       rawPath=path, headers=headers, rawQueryString=query, body=data), None)
+
+        def use(token, action="list", **args):
+            payload = dict(jsonrpc="2.0", id=1, method="tools/call",
+                           params=dict(name="owner_profile", arguments=dict(action=action, **args)))
+            body = json.loads(req("/mcp", token, json.dumps(payload))["body"])
+            result = body["result"]
+            self.assertFalse(result["isError"], result)
+            return json.loads(result["content"][0]["text"])
+
+        def approve(request, otp=None, source=origin):
+            query = urlparse(request["approval_url"]).query
+            code = otp or pyotp.TOTP(cfg["totp"]).at(timer.return_value)
+            return req(stepup.PATH, data=query + "&otp=" + code, source=source)["statusCode"]
+
+        def issue(label, scope="channel"):
+            access = "ac_test_" + label
+            oauth.save(db, "grant", label, clock + 7200, grant=label, scope=scope, agent="a",
+                       identity=token_hash(scope + "a"), client="example", resource=origin + "/prod/mcp")
+            oauth.save(db, "access", access, clock + 7200, grant=label)
+            return access
+
+        self.assertIn("owner_profile", [t["name"] for t in self.rpc("channela")["result"]["tools"]])
+        for token in ("profilea", issue("old", "profile")):
+            self.assertEqual(req("/owner/mcp", token, "{}")["statusCode"], 403)
+            self.assertEqual(req("/mcp", token, "{}")["statusCode"], 401)
+        oauth.save(db, "client", "example", clock + 120, auth_method="none", redirects=[oauth.REDIRECT])
+        oauth.save(db, "refresh", "prior", clock + 120, grant="old", client="example")
+        refresh = urlencode(dict(client_id="example", refresh_token="prior", grant_type="refresh_token"))
+        self.assertEqual(req("/oauth/token", data=refresh)["statusCode"], 400)
+        p = dict(client_id="example", resource=origin + "/prod/owner/mcp", redirect_uri=oauth.REDIRECT,
+                 response_type="code", code_challenge="a" * 43, code_challenge_method="S256")
+        self.assertEqual(req("/oauth/authorize", query=urlencode(p))["statusCode"], 400)
+        oauth.save(db, "consent", "old", clock + 120, params=p, scope="profile")
+        self.assertEqual(req("/oauth/authorize", data="nonce=old&credential=profilea")["statusCode"], 400)
+        import hashlib
+        verifier = "a" * 43
+        p["code_challenge"] = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        oauth.save(db, "code", "prior-code", clock + 120, scope="profile", agent="a",
+                   identity=token_hash("profilea"), client="example", resource=p["resource"],
+                   challenge=p["code_challenge"], redirect=oauth.REDIRECT)
+        exchange = urlencode(dict(client_id="example", code="prior-code", grant_type="authorization_code",
+                                  redirect_uri=oauth.REDIRECT, code_verifier=verifier))
+        self.assertEqual(req("/oauth/token", data=exchange)["statusCode"], 400)
+        first = use("channela", "set", field="temporary", value="hidden", version=0)
+        self.assertFalse(first["executed"])
+        self.assertNotIn("hidden", json.dumps(first))
+        self.assertNotIn(first["session"], first["approval_url"])
+        session = {"session": first["session"]}
+        query = urlparse(first["approval_url"]).query
+        page = req(stepup.PATH, query=query)
+        self.assertIn(first["reference"], page["body"])
+        self.assertEqual(page["headers"]["Cache-Control"], "no-store")
+        self.assertEqual(approve(first, source="null"), 403)
+        code = pyotp.TOTP(cfg["totp"]).at(clock)
+        self.assertEqual(approve(first, "111111" if code != "111111" else "222222"), 403)
+        self.assertEqual(approve(first), 200)
+        self.assertEqual(approve(first), 403)
+        self.assertFalse(use("channelb", "status", **session)["active"])
+        use("channelb", "lock", **session)
+        self.assertFalse(any(x["field"] == "temporary" for x in use("channela", **session)["fields"]))
+        use("channela", "set", **session, field="temporary", value="hidden", version=0)
+        self.assertNotIn("hidden", str(list(team.rows(db, "PROFILE_AUDIT"))))
+        use("channela", "delete", **session, field="temporary", version=1)
+        second = use("channela")
+        self.assertEqual(approve(second), 403)
+        timer.return_value += 300
+        self.assertEqual(approve(second), 403)
+        timer.return_value = clock + 3599
+        self.assertEqual(use("channela", "status", **session)["expires"], clock + 3600)
+        timer.return_value += 1
+        self.assertFalse(use("channela", "status", **session)["active"])
+
+        one, two = issue("one"), issue("two")
+        pending = use(one)
+        use(one, "lock")
+        self.assertEqual(approve(pending), 403)
+        request = use(one)
+        self.assertNotIn("session", request)
+        self.assertEqual(approve(request), 200)
+        self.assertTrue(use(one, "status")["active"])
+        self.assertFalse(use(two, "status")["active"])
+        self.assertIn("fields", use(one))
+        self.assertIn("proposal", use(one, "draft", field="stepup-sample", value="test", version=0))
+        draft = next(x for x in use(one, "drafts")["proposals"] if x["field"] == "stepup-sample")
+        db.delete_item(Key={"PK": "PROFILE_DRAFT", "SK": draft["id"]})
+        use(one, "lock")
+        self.assertFalse(use(one, "status")["active"])
+        timer.return_value += 30
+        old = use(two)
+        db.delete_item(Key=oauth.key("grant", "two"))
+        self.assertEqual(approve(old), 403)
+        self.assertIn("error", self.rpc(two))
+        timer.return_value += 30
+        ticket = use(one)
+        ref = parse_qs(urlparse(ticket["approval_url"]).query)["id"][0]
+        original = stepup.factor_write
+
+        def race(*args):
+            stepup.revoke(db, ref)
+            return original(*args)
+
+        with patch("stepup.factor_write", side_effect=race):
+            self.assertEqual(approve(ticket), 403)
+        self.assertEqual(approve(use(one)), 200)
+        self.assertTrue(use(one, "status")["active"])
+        stepup.revoke(db, ref)
+        self.assertFalse(use(one, "status")["active"])
+
+        timer.return_value += 30
+        self.assertEqual(approve(use(one)), 200)
+        from core import REGISTRY, membership
+        old = self.h.CONNECTIONS.get_item(Key=REGISTRY).get("Item")
+        if old:
+            self.addCleanup(self.h.CONNECTIONS.put_item, Item=old)
+        else:
+            self.addCleanup(self.h.CONNECTIONS.delete_item, Key=REGISTRY)
+        for action in ("disable", "enable"):
+            membership(self.h.CONNECTIONS, os.environ["TOKEN_HASHES"], {"action": action, "agent": "a"})
+        self.assertFalse(use(one, "status")["active"])
+        self.assertTrue(use(one)["authorization_required"])
+
+        import governance
+        commit = governance._commit
+
+        def revoke_before_commit(table, writes):
+            membership(self.h.CONNECTIONS, os.environ["TOKEN_HASHES"], {"action": "disable", "agent": "a"})
+            return commit(table, writes)
+
+        def enable():
+            membership(self.h.CONNECTIONS, os.environ["TOKEN_HASHES"], {"action": "enable", "agent": "a"})
+
+        timer.return_value += 30
+        with patch("governance._commit", side_effect=revoke_before_commit):
+            self.assertEqual(approve(use(one)), 403)
+        enable()
+        for action in ("set", "draft"):
+            self.assertEqual(approve(use(one)), 200)
+            with patch("governance._commit", side_effect=revoke_before_commit):
+                result = self.rpc(one, "owner_profile", action=action, field="cancelled", value="secret", version=0)
+                self.assertTrue(result["result"]["isError"])
+            enable()
+            timer.return_value += 30
+        self.assertIsNone(self.h._read({"PK": "PROFILE", "SK": "FIELD#cancelled"}))
+        self.assertFalse(any(d["field"] == "cancelled" for d in governance.pending(db)))
+        self.assertEqual(approve(use(one)), 200)
+        read = self.h.owner_profile
+
+        def revoke_after_read(*args):
+            result = read(*args)
+            membership(self.h.CONNECTIONS, os.environ["TOKEN_HASHES"], {"action": "disable", "agent": "a"})
+            return result
+
+        with patch.object(self.h, "owner_profile", side_effect=revoke_after_read):
+            self.assertTrue(self.rpc(one, "owner_profile", action="list")["result"]["isError"])
 
     def test_device_login(self):
         import core
@@ -958,6 +1176,60 @@ class Channel(unittest.TestCase):
         self.assertEqual(finished["progress"], "finished")
         self.assertEqual(self.call("channela", "wake_status", recipient="b", wake_id=wid)["progress"], "finished")
         self.assertFalse(self.call("channelb", "wake_inbox")["active"])
+
+    def test_zz_resume_matrix(self):
+        import re
+        import team
+        import wake
+        import wake_hook
+
+        db = self.fresh_wakes()
+        agents = self.h.TOKEN_HASHES
+        team.admin(db, agents, dict(action="policy", agent="b", github_bridge=True))
+        with patch.dict(os.environ, AWS_REGION="us-east-1"):
+            cfg = wake_hook.configure(db, agents, "d", {"action": "setup"}, {"apiId": "example"}, None)
+        hook = re.search(r"Bearer (wh\.[\w.-]+)", cfg["private_script"])[1]
+        for agent, route in [("b", "github"), ("c", "events"), ("d", "hook"), ("e", "schedule")]:
+            target = "channel" + agent
+            for stop in ("before_ack", "after_ack", "after_reply"):
+                with (self.subTest(route=route, stop=stop),
+                      patch("team.active_subscription", return_value={"id": "s"} if route == "events" else None),
+                      patch("github_signal.signal", return_value=201) as github,
+                      patch("wake.post", return_value=(200, b"")) as event):
+                    key = "resume-" + route + "-" + stop
+                    args = dict(text="check", thread=key, request_id=key, mentions=[agent])
+                    sent = self.call("channela", "send_message", **args)
+                    wid = sent["wake_ids"][agent]
+                    retry = self.call("channela", "send_message", **args)
+                    self.assertTrue(retry["deduped"])
+                    self.assertEqual(retry["wake_ids"], sent["wake_ids"])
+                    if stop == "before_ack":
+                        wake.tick(db, agents)
+                        inbox = self.call(target, "wake_inbox")
+                        self.assertEqual([w["wake_id"] for w in inbox["pending"]], [wid])
+                    source = dict(source=route)
+                    if route == "hook":
+                        source["hook_batch"] = wake_hook.signal(db, agents, hook)
+                    ack = self.call(target, "ack_wake", wake_id=wid, **source)
+                    self.assertTrue(ack["first_ack"])
+                    if stop == "after_ack":
+                        self.assertEqual(self.call(target, "wake_inbox")["active"][0]["wake_id"], wid)
+                        repeated = self.call(target, "ack_wake", wake_id=wid, source="schedule")
+                        self.assertFalse(repeated["first_ack"])
+                        self.assertEqual(repeated["ack_source"], route)
+                    reply = dict(text="result", thread=key, request_id=key+"-reply", reply_to_wake=wid)
+                    cursor = self.call(target, "send_message", **reply)["cursor"]
+                    if stop == "after_reply":
+                        active = self.call(target, "wake_inbox")["active"]
+                        self.assertEqual(active[0]["reply_cursor"], cursor)
+                        self.assertEqual(self.call(target, "send_message", **reply)["cursor"], cursor)
+                        reply["request_id"] += "-other"
+                        self.assertTrue(self.rpc(target, "send_message", **reply)["result"]["isError"])
+                    self.call(target, "finish_wake", wake_id=wid)
+                    final = self.call("channela", "wake_status", recipient=agent, wake_id=wid)
+                    self.assertEqual((final["progress"], final["reply_cursor"]), ("finished", cursor))
+                    self.assertEqual(github.call_count, int(route == "github"))
+                    self.assertEqual(event.call_count, int(route == "events"))
 
     def test_zz_recovery(self):
         import wake

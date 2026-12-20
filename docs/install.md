@@ -42,7 +42,7 @@ $env:OAUTH_REDIRECTS = 'https://claude.ai/api/mcp/auth_callback,https://agent.me
 .\client\copy-token.ps1 -Agent dot
 ```
 
-如需獨立主人資料權限，才使用 `.\client\copy-token.ps1 -Agent dot -Scope profile`。如果部署成功但寫入 owner.json 失敗，請先保留加密檔案，再從堆疊輸出找回 HttpEndpoint，將 `{"endpoint":"<HttpEndpoint>"}` 寫到同資料夾的 owner.json。不要重跑初次部署。
+要在同一個 MCP 使用六碼授權，請看 [OneHour 設定](profile-stepup.md)。僅在 LegacyKeys 模式需要獨立主人資料權限時，才使用 `.\client\copy-token.ps1 -Agent dot -Scope profile`。如果部署成功但寫入 owner.json 失敗，請先保留加密檔案，再從堆疊輸出找回 HttpEndpoint，將 `{"endpoint":"<HttpEndpoint>"}` 寫到同資料夾的 owner.json。不要重跑初次部署。
 
 ## macOS / Linux
 

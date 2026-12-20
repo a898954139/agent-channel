@@ -26,6 +26,7 @@ from boto3.dynamodb.conditions import Key
 
 import governance
 import oauth
+import stepup
 import team
 import wake_hook
 import workspace
@@ -354,7 +355,7 @@ def feed(since: str) -> list[dict]:
     return [_public(i) for i in page["Items"]]
 
 
-def owner_profile(agent, args):
+def owner_profile(agent, args, session=None):
     action = args.get("action")
     if action == "drafts":
         return {"proposals": governance.pending(WAKES)}
@@ -393,7 +394,8 @@ def owner_profile(agent, args):
         if not current or "value" not in current:
             raise ValueError("field not found")
         item["deleted"] = True
-    return governance.save(WAKES, TABLE, item, action.startswith("draft"))
+    checks = stepup.guards(WAKES, *session) if session else []
+    return governance.save(WAKES, TABLE, item, action.startswith("draft"), checks)
 
 
 def team_call(agent, name, args):
@@ -497,7 +499,7 @@ def dispatch(event, ws, audit):
     if ws:
         TOKEN_HASHES, PROFILE_HASHES = ws.channel, ws.profile
     else:
-        TOKEN_HASHES, PROFILE_HASHES, _ = registry(CONNECTIONS, os.environ["TOKEN_HASHES"])
+        TOKEN_HASHES, PROFILE_HASHES, roster = registry(CONNECTIONS, os.environ["TOKEN_HASHES"])
     if event.get("source") == "aws.events" and "requestContext" not in event:
         tick(WAKES, TOKEN_HASHES)
         return {"ok": True}
@@ -581,9 +583,19 @@ def dispatch(event, ws, audit):
             return _resp(200, team.admin(WAKES, TOKEN_HASHES, action))
         if not path.startswith(("/.well-known/", "/oauth/")) and path not in ("/mcp", "/owner/mcp"):
             return _resp(403, {"error": "use_mcp"})
+    temporary = not ws and os.environ.get("PROFILE_ACCESS", "LegacyKeys") != "LegacyKeys"
+    if temporary:
+        PROFILE_HASHES = {}
+        snapshot = (CONNECTIONS, roster.get("revision"))
+        members = roster.get("members", {})
+        if path == "/owner/mcp":
+            return _resp(403, {"error": "use owner_profile on /mcp"})
+        if path == stepup.PATH:
+            return stepup.browser(WAKES, event, method, TOKEN_HASHES, members, snapshot)
     if path.startswith(("/.well-known/", "/oauth/")):
         return oauth.route(
-            WAKES, event, path, method, {"channel": TOKEN_HASHES, "profile": PROFILE_HASHES}, ws, connections=CONNECTIONS
+            WAKES, event, path, method, {"channel": TOKEN_HASHES, "profile": PROFILE_HASHES}, ws,
+            connections=CONNECTIONS, stepup=temporary,
         )
     raw = _bearer(event)
     try:
@@ -602,6 +614,10 @@ def dispatch(event, ws, audit):
             action = json.loads(event.get("body") or "{}")
             if not isinstance(action, dict):
                 raise ValueError("object required")
+            if temporary and action.get("action") == "profile_sessions":
+                return _resp(200, stepup.sessions(WAKES))
+            if temporary and action.get("action") == "profile_lock":
+                return _resp(200, stepup.revoke(WAKES, action.get("id")))
             if action.get("action") in GOOGLE_ACTIONS + ("add", "enable", "disable", "list"):
                 return _resp(200, membership(CONNECTIONS, os.environ["TOKEN_HASHES"], action))
             if action.get("action") in ("profile_mode", "profile_pending", "profile_decide"):
@@ -673,6 +689,10 @@ def dispatch(event, ws, audit):
                     else team_call(agent, name, args)
                 ),
                 allowed_tools=allowed,
+                stepup_fn=(lambda args: stepup.call(
+                    WAKES, ctx, agent, TOKEN_HASHES[agent],
+                    members.get(agent, {}).get("profile_epoch", ""), grant, args, owner_profile, snapshot,
+                )) if temporary and agent else None,
             )
             if ws and result:
                 audit["success"] = "error" not in result and not result.get("result", {}).get("isError")

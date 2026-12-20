@@ -77,7 +77,7 @@ print(rules)
 
 ## 主人資料核准
 
-使用獨立的 profile 連線。所有 profile 代理可用 `owner_profile` 的 `draft` 或 `draft_delete` 暫存變更，例如 `{"action":"draft","field":"timezone","value":"UTC","version":0}`。`drafts` 列出所有未過期提案，僅供核對。正式資料只讀 `list`。提案記載預期寫入的新版本，七天後無法讀取或核准，DynamoDB TTL 稍後實體清除。暫存內容不會進群聊。
+預設使用獨立的 profile 連線。[OneHour 模式](profile-stepup.md)在同一個 MCP 授權。取得權限的代理可用 `owner_profile` 的 `draft` 或 `draft_delete` 暫存變更，例如 `{"action":"draft","field":"timezone","value":"UTC","version":0}`。`drafts` 列出所有未過期提案，僅供核對。正式資料只讀 `list`。提案記載預期寫入的新版本，七天後無法讀取或核准，DynamoDB TTL 稍後實體清除。暫存內容不會進群聊。
 
 主人可在私人終端執行以下指令。預設 `direct` 允許 profile 憑證直接 set/delete。切換到 `approval` 後這兩種操作也只產生提案。一般頻道和 profile 憑證都不能核准、拒絕或換模式。
 

@@ -123,7 +123,7 @@ def begin_google(db, provider, root, p, scope, now):
     return response
 
 
-def route(db, event, path, method, identities, ws=None, connections=None):
+def route(db, event, path, method, identities, ws=None, connections=None, stepup=False):
     ctx = event["requestContext"]
     origin = address(ctx)
     root = origin + "/prod"
@@ -132,6 +132,8 @@ def route(db, event, path, method, identities, ws=None, connections=None):
     try:
         if method == "GET" and path.startswith("/.well-known/oauth-protected-resource"):
             scope = "profile" if path.endswith("/owner/mcp") else "channel"
+            if stepup and scope == "profile":
+                raise ValueError
             return reply(
                 {
                     "resource": root + SCOPES[scope],
@@ -157,7 +159,7 @@ def route(db, event, path, method, identities, ws=None, connections=None):
                         "client_secret_post",
                     ],
                     "authorization_response_iss_parameter_supported": True,
-                    "scopes_supported": ["channel", "profile", "offline_access"],
+                    "scopes_supported": (["channel"] if stepup else list(SCOPES)) + ["offline_access"],
                 }
             )
         raw = event.get("body") or ""
@@ -226,7 +228,7 @@ def route(db, event, path, method, identities, ws=None, connections=None):
             ):
                 raise ValueError
             scope = next((s for s, pathpart in SCOPES.items() if root + pathpart == p["resource"]), None)
-            if not scope or set(p.get("scope", scope).split()) - {scope, "offline_access"}:
+            if not scope or (stepup and scope == "profile") or set(p.get("scope", scope).split()) - {scope, "offline_access"}:
                 raise ValueError
             if ws:
                 return begin_google(db, ws, root, p, scope, now)
@@ -322,6 +324,8 @@ def route(db, event, path, method, identities, ws=None, connections=None):
                 )
             p = record["params"]
             scope = record["scope"]
+            if stepup and scope == "profile":
+                raise ValueError
             if "deny" in q:
                 agent = None
             elif ws:

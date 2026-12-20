@@ -290,6 +290,7 @@ def wake(table, agents, agent, name, args, *, notice=None):
                 evidence = "batch_matched"
         # One winner owns both timestamp and attribution. Never backfill a legacy ack.
         try:
+            first_ack = True
             result = table.update_item(
                 Key=key,
                 ConditionExpression="attribute_exists(PK) AND attribute_not_exists(started) AND #e > :now",
@@ -299,9 +300,11 @@ def wake(table, agents, agent, name, args, *, notice=None):
                 ReturnValues="ALL_NEW",
             )["Attributes"]
         except table.meta.client.exceptions.ConditionalCheckFailedException:
+            first_ack = False
             result = team.get(table, key["PK"], key["SK"])
             if not result.get("started") or result["expires"] <= now:
                 raise ValueError("wake unavailable") from None
+        result["first_ack"] = first_ack
         result["collaboration_rules"] = team.collaboration_rules(table)
         if result.get("finished"):
             return public(result)

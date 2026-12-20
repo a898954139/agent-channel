@@ -101,14 +101,22 @@ def field_write(table, item):
     return {"Put": put}
 
 
-def save(db, table, item, draft):
+def audit_write(db, item, operation):
+    entry = {k: item[k] for k in ("field", "version", "updated_by", "updated_at", "approved_by") if k in item}
+    return {"Put": {"TableName": db.name, "Item": {
+        "PK": "PROFILE_AUDIT", "SK": now_iso() + "#" + uuid4().hex,
+        "operation": operation, "deleted": item.get("deleted", False), **entry,
+    }}}
+
+
+def save(db, table, item, draft, checks=()):
     if draft or mode(db) == "approval":
         key = uuid4().hex
         proposal = {**team.clean(item), "id": key, "expires": int(time.time()) + 604800}
-        db.put_item(
-            Item={"PK": "PROFILE_DRAFT", "SK": key, **proposal},
-            ConditionExpression="attribute_not_exists(PK)",
-        )
+        _commit(db, [*checks, {"Put": {
+            "TableName": db.name, "Item": {"PK": "PROFILE_DRAFT", "SK": key, **proposal},
+            "ConditionExpression": "attribute_not_exists(PK)",
+        }}, audit_write(db, item, "draft")])
         return {"pending": True, "proposal": proposal}
     # A concurrent switch to approval must invalidate a direct write.
     guard = {
@@ -118,7 +126,7 @@ def save(db, table, item, draft):
         "ExpressionAttributeNames": {"#m": "mode"},
         "ExpressionAttributeValues": {":direct": "direct"},
     }
-    _commit(db, [{"ConditionCheck": guard}, field_write(table, item)])
+    _commit(db, [*checks, {"ConditionCheck": guard}, field_write(table, item), audit_write(db, item, "write")])
     return team.clean(item)
 
 
@@ -158,5 +166,6 @@ def administer(db, table, args):
         }
         del item["id"]
         writes.append(field_write(table, item))
+        writes.append(audit_write(db, item, "approve"))
     _commit(db, writes)
     return {"id": key, "status": args["status"]}
