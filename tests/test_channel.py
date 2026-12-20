@@ -537,6 +537,133 @@ class Channel(unittest.TestCase):
                 get.return_value.json.return_value = dict(user, **changed)
                 self.assertFalse(workspace.active(cfg, "123"))
 
+    def test_device_login(self):
+        import core
+        import hashlib
+        import oauth
+        import re
+        import secrets
+        import time
+        from urllib.parse import urlencode
+
+        db = self.h.CONNECTIONS
+        old = db.get_item(Key=core.REGISTRY).get("Item")
+        if old:
+            self.addCleanup(db.put_item, Item=old)
+        else:
+            self.addCleanup(db.delete_item, Key=core.REGISTRY)
+        cfg = dict(email="tester@example.invalid", web=dict(client_id="web-id", client_secret="fixture"))
+        self.enterContext(patch.dict(os.environ, AWS_REGION="us-east-1", STACK_NAME="sample",
+                                     ADMIN_HASH=token_hash("test-admin")))
+        self.enterContext(patch("workspace.google_settings", return_value=(cfg, 1)))
+        self.enterContext(patch("workspace.google_tokens", return_value=dict(id_token="google")))
+        verify = self.enterContext(patch("workspace.verified_claims"))
+        redirect = "http://127.0.0.1:41567/callback"
+        for bad in ("http://localhost.evil:8000/callback", "http://127.0.0.1:65536/callback",
+                    "http://localhost:8080/callback#x", "http://localhost:9000/redirect"):
+            self.assertFalse(oauth.loopback(bad))
+        ctx = {"apiId": "demo", "stage": "prod"}
+        origin = oauth.address(ctx)
+
+        def req(path, data=None, token=None, **kw):
+            headers = {"origin": origin, "content-type": "application/x-www-form-urlencoded"}
+            if token:
+                headers["authorization"] = "Bearer " + token
+            ctx["http"] = {"method": "GET" if data is None else "POST"}
+            return self.h.handler(dict(requestContext=ctx, rawPath=path, headers=headers,
+                                       body=urlencode(data) if isinstance(data, dict) else data, **kw), None)
+
+        client = json.loads(req("/oauth/register", json.dumps({"redirect_uris": [redirect]}))["body"])["client_id"]
+        verifier = secrets.token_urlsafe(48)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        resource = origin + "/prod/mcp"
+        p = dict(resource=resource, client_id=client, state="xyz", code_challenge=challenge,
+                 response_type="code", code_challenge_method="S256", redirect_uri=redirect)
+
+        def nonce(page):
+            return re.search(r'name="nonce" value="([^"]+)"', page["body"])[1]
+
+        def change(action, mail=cfg["email"], expected=200):
+            data = json.dumps(dict(action="google_" + action, email=mail))
+            self.assertEqual(req("/admin", data, token="not-admin")["statusCode"], 401)
+            result = req("/admin", data, token="test-admin")
+            self.assertEqual(result["statusCode"], expected, result)
+            return json.loads(result["body"])
+
+        self.assertEqual(change("list")["accounts"], [])
+        self.assertEqual(req("/oauth/authorize", rawQueryString=urlencode(p))["statusCode"], 503)
+        change("add", cfg["email"].upper())
+
+        def login(subject="789", cookie_ok=True, email=cfg["email"], verified=True, hd="example.invalid"):
+            page = req("/oauth/authorize", rawQueryString=urlencode(p))
+            self.assertIn("Google", page["body"])
+            start = req("/oauth/authorize", dict(nonce=nonce(page), start_google="1"))
+            query = parse_qs(urlparse(start["headers"]["Location"]).query)
+            self.assertEqual(query["client_id"], ["web-id"])
+            cookies = [start["cookies"][0].split(";")[0]] if cookie_ok else []
+            verify.return_value = dict(sub=subject, email=email, email_verified=verified, hd=hd,
+                                       nonce=query["nonce"][0], iat=int(time.time()), azp="web-id")
+            data = urlencode(dict(code="example", state=query["state"][0]))
+            confirm = req("/oauth/google/callback", rawQueryString=data, cookies=cookies)
+            self.assertEqual(req("/oauth/google/callback", rawQueryString=data, cookies=cookies)["statusCode"], 400)
+            return confirm, cookies
+
+        profile = urlencode(dict(p, resource=origin + "/prod/owner/mcp"))
+        self.assertEqual(req("/oauth/authorize", rawQueryString=profile)["statusCode"], 400)
+        self.assertEqual(login(email="other@example.invalid")[0]["statusCode"], 400)
+        self.assertEqual(login(hd=None)[0]["statusCode"], 400)
+        self.assertEqual(login(verified=False)[0]["statusCode"], 400)
+        self.assertEqual(login(cookie_ok=False)[0]["statusCode"], 400)
+        page, cookies = login()
+        self.assertNotIn('name="otp"', page["body"])
+        consent = dict(nonce=nonce(page))
+        response = req("/oauth/authorize", consent, cookies=cookies)
+        self.assertEqual(req("/oauth/authorize", consent, cookies=cookies)["statusCode"], 400)
+        self.assertEqual(login("999")[0]["statusCode"], 400)
+        self.assertEqual(response["statusCode"], 303, response)
+        code = parse_qs(urlparse(response["headers"]["Location"]).query)["code"][0]
+        data = dict(code=code, client_id=client, grant_type="authorization_code",
+                    redirect_uri=redirect, resource=resource, code_verifier=verifier)
+        first = json.loads(req("/oauth/token", data)["body"])
+        token = first["access_token"]
+        self.assertEqual(first["scope"], "channel")
+        self.assertIn("result", self.rpc(token))
+        agent = oauth.resolve(self.h.WAKES, token, "channel", self.h.TOKEN_HASHES)["agent"]
+        self.assertTrue(agent.startswith("device-"))
+        self.assertEqual(self.call(token, "agent_directory")["current_agent"], agent)
+        self.assertNotIn(agent, self.h.PROFILE_HASHES)
+        for target in ("/owner/mcp", "/admin"):
+            self.assertEqual(req(target, "{}", token=token)["statusCode"], 401)
+        self.call(token, "send_message", text="device test", thread="device-login")
+        page, cookies = login()
+        self.assertEqual(change("list")["accounts"][0]["agents"], [agent])
+        change("add", "second@example.invalid")
+        other_page, other_cookies = login("456", email="second@example.invalid")
+        res = req("/oauth/authorize", dict(nonce=nonce(other_page)), cookies=other_cookies)
+        other_code = parse_qs(urlparse(res["headers"]["Location"]).query)["code"][0]
+        other = json.loads(req("/oauth/token", dict(data, code=other_code))["body"])["access_token"]
+        change("disable")
+        self.assertIn("result", self.rpc(other))
+        self.assertIn("error", self.rpc(token))
+        change("enable")
+        self.assertIn("error", self.rpc(token))
+        refresh = dict(refresh_token=first["refresh_token"], grant_type="refresh_token", client_id=client)
+        self.assertEqual(req("/oauth/token", refresh)["statusCode"], 400)
+        self.assertEqual(req("/oauth/authorize", dict(nonce=nonce(page)), cookies=cookies)["statusCode"], 403)
+        for action in ("revoke", "remove"):
+            page, cookies = login()
+            response = req("/oauth/authorize", dict(nonce=nonce(page)), cookies=cookies)
+            data["code"] = parse_qs(urlparse(response["headers"]["Location"]).query)["code"][0]
+            access = json.loads(req("/oauth/token", data)["body"])["access_token"]
+            self.assertIn("result", self.rpc(access))
+            change(action)
+            self.assertIn("error", self.rpc(access))
+        self.assertEqual(login()[0]["statusCode"], 400)
+        self.assertEqual(login("456", email="second@example.invalid")[0]["statusCode"], 200)
+        change("add")
+        self.assertIn("error", self.rpc(access))
+        self.assertIn("result", self.rpc(other))
+
     def test_oauth_flow(self):
         import hashlib
         import re

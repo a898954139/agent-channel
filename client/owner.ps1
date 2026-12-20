@@ -1,9 +1,9 @@
 # PowerShell 5.1 or 7. Run locally as the vault owner.
 param(
- [ValidateSet('overview','profile_mode','profile_pending','profile_decide','rules','answer','pause','resume','revoke','policy','add','disable','enable','list')][string]$Action='overview',
+ [ValidateSet('google_list','google_add','google_enable','google_disable','google_revoke','google_remove','overview','profile_mode','profile_pending','profile_decide','rules','answer','pause','resume','revoke','policy','add','disable','enable','list')][string]$Action='overview',
  [ValidateSet('direct','approval')][string]$Mode, [string]$Id, [string]$Answer, [ValidateSet('approved','rejected','answered')][string]$Status='answered',
  [switch]$AppendWorkflow, [string[]]$Rules, [long]$Version=-1,
- [string]$Grant, [string]$Agent, [hashtable]$Policy=@{}
+ [string]$Email, [string]$Grant, [string]$Agent, [hashtable]$Policy=@{}
 )
 $ErrorActionPreference='Stop'
 $folder=Join-Path $env:LOCALAPPDATA 'agent-channel'
@@ -47,6 +47,11 @@ try {
    } finally {$hash.Dispose();$local.Dispose()}
  }
  $payload=switch($Action){
+   'google_list' {@{action=$Action}}
+   {$_ -in 'google_add','google_disable','google_enable','google_remove','google_revoke'} {
+     if(!$Email){throw 'Specify -Email'}
+     @{action=$Action;email=$Email}
+   }
    'add' {$enroll}
    'enable' {@{action='enable';agent=$Agent}}
    'disable' {@{action='disable';agent=$Agent}}

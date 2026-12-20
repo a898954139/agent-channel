@@ -34,6 +34,7 @@ from core import (
     TASK_ID_RE,
     authenticate,
     is_duplicate,
+    GOOGLE_ACTIONS,
     membership,
     merge_task,
     now_iso,
@@ -398,6 +399,7 @@ def owner_profile(agent, args):
 def team_call(agent, name, args):
     if name == "agent_directory":
         result = team.directory(WAKES, TOKEN_HASHES)
+        result["current_agent"] = agent
         tasks = list_tasks()
         for a in result["agents"]:
             a["active_tasks"] = [
@@ -581,7 +583,7 @@ def dispatch(event, ws, audit):
             return _resp(403, {"error": "use_mcp"})
     if path.startswith(("/.well-known/", "/oauth/")):
         return oauth.route(
-            WAKES, event, path, method, {"channel": TOKEN_HASHES, "profile": PROFILE_HASHES}, ws
+            WAKES, event, path, method, {"channel": TOKEN_HASHES, "profile": PROFILE_HASHES}, ws, connections=CONNECTIONS
         )
     raw = _bearer(event)
     try:
@@ -600,7 +602,7 @@ def dispatch(event, ws, audit):
             action = json.loads(event.get("body") or "{}")
             if not isinstance(action, dict):
                 raise ValueError("object required")
-            if action.get("action") in ("add", "enable", "disable", "list"):
+            if action.get("action") in GOOGLE_ACTIONS + ("add", "enable", "disable", "list"):
                 return _resp(200, membership(CONNECTIONS, os.environ["TOKEN_HASHES"], action))
             if action.get("action") in ("profile_mode", "profile_pending", "profile_decide"):
                 return _resp(200, governance.administer(WAKES, TABLE, action))

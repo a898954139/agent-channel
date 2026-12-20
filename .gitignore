@@ -12,3 +12,5 @@ owner.json
 agent-channel-wake.sh
 *.pem
 *.key
+client_secret*.json
+google.json

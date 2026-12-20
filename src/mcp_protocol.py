@@ -18,7 +18,7 @@ import json
 from governance import ACTIONS
 from wake import ACK_SOURCES, CallbackError
 
-SERVER_INFO = {"name": "agent-channel", "version": "0.4.1"}
+SERVER_INFO = {"name": "agent-channel", "version": "0.4.2"}
 DEFAULT_PROTOCOL = "2025-03-26"
 
 TOOLS = [

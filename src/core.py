@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import secrets
 from datetime import datetime, timezone
 
 STATUSES = {"todo", "doing", "blocked", "done"}
@@ -29,14 +30,66 @@ REGISTRY = {"connectionId": "#members"}
 def registry(table, config):
     channel, profile = parse_hashes(config)
     row = table.get_item(Key=REGISTRY, ConsistentRead=True).get("Item", {})
+    active = {g["id"] for g in row.get("google", {}).values() if g["enabled"]}
     for name, entry in row.get("members", {}).items():
-        if entry.get("disabled"):
+        if entry.get("disabled") or (entry.get("device") and entry.get("admission") not in active):
             channel.pop(name, None)
             profile.pop(name, None)
+        elif entry.get("device"):
+            channel[name] = entry["device"]
         elif entry.get("channel"):
             channel[name] = entry["channel"]
             profile[name] = entry["profile"]
     return channel, profile, row
+
+
+GOOGLE_ACTIONS = ("google_list", "google_add", "google_disable", "google_enable", "google_remove", "google_revoke")
+
+
+def _google_admin(table, row, members, google, args):
+    action = args["action"]
+    if action == "google_list":
+        return {"accounts": [
+            {"email": mail, "enabled": g["enabled"], "bound": "subject" in g,
+             "agents": sorted(n for n, m in members.items() if m.get("admission") == g["id"])}
+            for mail, g in sorted(google.items())
+        ]}
+    mail = args.get("email")
+    if (not isinstance(mail, str) or len(mail) > 254
+            or not re.fullmatch(r"[a-zA-Z0-9._+%-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}", mail)):
+        raise ValueError("expected one Google email")
+    mail = mail.lower()
+    if action == "google_add":
+        if mail in google:
+            raise ValueError("already listed")
+        google[mail] = {"enabled": True, "id": secrets.token_hex(16)}
+    elif mail not in google:
+        raise ValueError("not listed")
+    elif action == "google_remove":
+        del google[mail]
+    elif action == "google_enable":
+        google[mail]["enabled"] = True
+    else:
+        if action == "google_disable":
+            google[mail]["enabled"] = False
+        google[mail]["id"] = secrets.token_hex(16)
+    _save_registry(table, row, members, google)
+    return {"email": mail, "enabled": google.get(mail, {}).get("enabled", False)}
+
+
+def _save_registry(table, row, members, google):
+    opts = {"ConditionExpression": "attribute_not_exists(connectionId)"}
+    if row:
+        opts = {
+            "ConditionExpression": "revision=:old",
+            "ExpressionAttributeValues": {":old": row["revision"]},
+        }
+    try:
+        table.put_item(
+            Item={**REGISTRY, "members": members, "google": google, "revision": row.get("revision", 0) + 1}, **opts
+        )
+    except table.meta.client.exceptions.ConditionalCheckFailedException:
+        raise ValueError("roster changed, retry") from None
 
 
 def membership(table, config, args):
@@ -44,17 +97,29 @@ def membership(table, config, args):
     members = row.get("members", {})
     names = set(channel) | set(members)
     action = args["action"]
+    google = row.get("google", {})
+    if action in GOOGLE_ACTIONS:
+        return _google_admin(table, row, members, google, args)
     if action == "list":
         return {"enabled": sorted(channel), "disabled": sorted(names - set(channel))}
     name = args.get("agent")
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", name):
         raise ValueError("invalid agent name")
-    if action != "add" and name not in names:
+    if action not in ("add", "add_device") and name not in names:
         matches = [n for n in names if n.lower() == name.lower()]
         if len(matches) != 1:
             raise ValueError("unknown or ambiguous agent")
         name = matches[0]
-    if action == "add":
+    if action == "add_device":
+        if any(n.lower() == name.lower() for n in names):
+            raise ValueError("device already registered")
+        entry = google[args["email"]]
+        if (not entry["enabled"] or entry["id"] != args["admission"]
+                or entry.setdefault("subject", args["subject"]) != args["subject"]):
+            raise ValueError("not allowed")
+        members[name] = {"device": "device:" + token_hash(name), "oauth_only": True,
+                         "admission": entry["id"]}
+    elif action == "add":
         name = name.lower()
         entry = {k: args.get(k) for k in ("channel", "profile")}
         if any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v) for v in entry.values()):
@@ -70,21 +135,14 @@ def membership(table, config, args):
             raise ValueError("credential collision")
         members[name] = entry
     elif action in ("enable", "disable") and name in names:
+        if action == "enable" and members.get(name, {}).get("device") and not any(
+            g["enabled"] and g["id"] == members[name].get("admission") for g in google.values()
+        ):
+            raise ValueError("new Google login required")
         members.setdefault(name, {})["disabled"] = action == "disable"
     else:
         raise ValueError("unknown agent or action")
-    opts = {"ConditionExpression": "attribute_not_exists(connectionId)"}
-    if row:
-        opts = {
-            "ConditionExpression": "revision=:old",
-            "ExpressionAttributeValues": {":old": row["revision"]},
-        }
-    try:
-        table.put_item(
-            Item={**REGISTRY, "members": members, "revision": row.get("revision", 0) + 1}, **opts
-        )
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
-        raise ValueError("roster changed, retry") from None
+    _save_registry(table, row, members, google)
     return {"agent": name, "enabled": not members[name].get("disabled")}
 
 

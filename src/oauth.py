@@ -97,7 +97,33 @@ def service_token(db, ctx, ws):
     return reply({"access_token": token, "token_type": "Bearer", "expires_in": 900, "scope": "channel"})
 
 
-def route(db, event, path, method, identities, ws=None):
+def loopback(uri):
+    match = re.fullmatch(r"http://(?:127[.]0[.]0[.]1|localhost):([1-9][0-9]{0,4})/(?:oauth/)?callback", uri)
+    return bool(match and 1024 <= int(match[1]) <= 65535)
+
+
+def begin_google(db, provider, root, p, scope, now):
+    state = secrets.token_urlsafe()
+    binding = secrets.token_urlsafe()
+    location, extra = provider.begin(root, state)
+    save(
+        db,
+        "google",
+        state,
+        now + 300,
+        params=p,
+        scope=scope,
+        binding=token_hash(binding),
+        **extra,
+    )
+    response = reply("", 303, Location=location)
+    response["cookies"] = [
+        f"{workspace.COOKIE}={binding}; Max-Age=600; Secure; HttpOnly; SameSite=Lax; Path=/"
+    ]
+    return response
+
+
+def route(db, event, path, method, identities, ws=None, connections=None):
     ctx = event["requestContext"]
     origin = address(ctx)
     root = origin + "/prod"
@@ -148,7 +174,10 @@ def route(db, event, path, method, identities, ws=None):
                 not isinstance(redirects, list)
                 or not 1 <= len(redirects) <= 8
                 or not all(
-                    isinstance(u, str) and u.startswith("https://") and "#" not in u and u in allowed
+                    isinstance(u, str) and (
+                        (u.startswith("https://") and "#" not in u and u in allowed)
+                        or (not ws and loopback(u))
+                    )
                     for u in redirects
                 )
             ):
@@ -200,33 +229,19 @@ def route(db, event, path, method, identities, ws=None):
             if not scope or set(p.get("scope", scope).split()) - {scope, "offline_access"}:
                 raise ValueError
             if ws:
-                state = secrets.token_urlsafe()
-                binding = secrets.token_urlsafe()
-                location, extra = ws.begin(root, state)
-                save(
-                    db,
-                    "google",
-                    state,
-                    now + 300,
-                    params=p,
-                    scope=scope,
-                    binding=token_hash(binding),
-                    **extra,
-                )
-                response = reply("", 303, Location=location)
-                response["cookies"] = [
-                    f"{workspace.COOKIE}={binding}; Max-Age=600; Secure; HttpOnly; SameSite=Lax; Path=/"
-                ]
-                return response
-        if method == "GET" and (path == "/oauth/authorize" or (ws and path == workspace.CALLBACK)):
+                return begin_google(db, ws, root, p, scope, now)
+            if loopback(p["redirect_uri"]) and scope != "channel":
+                raise ValueError
+        if method == "GET" and path in ("/oauth/authorize", workspace.CALLBACK):
             nonce = secrets.token_urlsafe()
             extra = {}
+            google_form = ""
             credential = (
                 f'<p><label>請輸入該代理的 {scope} 金鑰<input type="password" required name="credential" autocomplete="off"></label></p>'
-                if not ws
+                if not ws and path == "/oauth/authorize"
                 else ""
             )
-            if ws:
+            if path == workspace.CALLBACK:
                 query = parse(event.get("rawQueryString", ""))
                 record = db.delete_item(Key=key("google", query["state"]), ReturnValues="ALL_OLD").get(
                     "Attributes"
@@ -238,19 +253,43 @@ def route(db, event, path, method, identities, ws=None):
                 ):
                     raise ValueError
                 p, scope = record["params"], record["scope"]
-                agent = ws.login(root, query["code"], record)
-                if agent not in identities[scope]:
-                    raise ValueError
-                extra = dict(agent=agent, identity=identities[scope][agent], binding=record["binding"])
-                credential = f"<p>工作區 {html.escape(ws.stack)} · 代理 {html.escape(agent)}</p>"
+                if ws:
+                    agent = ws.login(root, query["code"], record)
+                    if agent not in identities[scope]:
+                        raise ValueError
+                    extra = dict(agent=agent, identity=identities[scope][agent], binding=record["binding"])
+                    credential = f"<p>工作區 {html.escape(ws.stack)} · 代理 {html.escape(agent)}</p>"
+                else:
+                    import device_login
+
+                    if scope != "channel":
+                        raise ValueError
+                    extra, credential = device_login.confirm(connections, root, record, query["code"])
+            elif not ws and scope == "channel":
+                import device_login
+
+                if device_login.ready(connections):
+                    google_form = (
+                        '<form method="post" action="/prod/oauth/authorize">'
+                        f'<input type="hidden" name="nonce" value="{nonce}">'
+                        '<button type="submit" name="start_google" value="1">'
+                        '用 Google 登入並建立普通代理</button></form>'
+                    )
+                    if loopback(p["redirect_uri"]):
+                        credential = ""
+                    else:
+                        google_form += "<hr>"
+                elif loopback(p["redirect_uri"]):
+                    return reply("尚未設定網頁版 Google 登入。", 503)
             save(db, "consent", nonce, now + 300, params=p, scope=scope, **extra)
             label = "共用頻道、訊息、待辦、喚醒與檔案" if scope == "channel" else "主人資料（可讀寫）"
             page = f"""<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Agent Channel 授權</title><style>body{{font:18px/1.6 system-ui;max-width:32em;margin:10vh auto;padding:1em;color:#163444}}input,button{{padding:.7em;font:inherit}}input{{width:90%}}button{{background:#135e62;color:white;border:0;border-radius:.5em;margin-top:1em}}small{{overflow-wrap:anywhere}}</style>
 <h1>連接 Agent Channel</h1><p>授權範圍為 {label}，最長 30 天。請在 5 分鐘內完成授權。</p><small>回傳至 {html.escape(p["redirect_uri"])}</small>
+{google_form}
 <form method="post" action="/prod/oauth/authorize"><input type="hidden" name="nonce" value="{nonce}">
 {credential}
-<button>同意並連接</button><button name="deny" value="1" formnovalidate>取消</button></form></html>"""
+{"" if loopback(p["redirect_uri"]) and not extra else "<button>同意並連接</button>"}<button name="deny" value="1" formnovalidate>取消</button></form></html>"""
             return reply(
                 page,
                 **{
@@ -283,7 +322,9 @@ def route(db, event, path, method, identities, ws=None):
                 )
             p = record["params"]
             scope = record["scope"]
-            if ws:
+            if "deny" in q:
+                agent = None
+            elif ws:
                 agent = record["agent"]
                 if (
                     record["binding"] != workspace.cookie(event)
@@ -291,6 +332,23 @@ def route(db, event, path, method, identities, ws=None):
                 ):
                     raise ValueError
                 ws.check(agent)
+            elif record.get("device"):
+                import device_login
+
+                if scope != "channel" or record["binding"] != workspace.cookie(event):
+                    raise ValueError
+                try:
+                    agent = device_login.enroll(connections, record)
+                except ValueError:
+                    return reply("普通代理驗證未完成。請從原應用程式重新登入。",
+                                 403, **{"Content-Type": "text/plain; charset=utf-8"})
+                identities["channel"][agent] = "device:" + token_hash(agent)
+            elif q.get("start_google") == "1" and scope == "channel":
+                import device_login
+
+                return begin_google(db, device_login.provider(connections), root, p, scope, now)
+            elif loopback(p["redirect_uri"]):
+                raise ValueError
             else:
                 agent = authenticate(q.get("credential"), identities[scope])
             params = {"iss": issuer, "state": p.get("state", "")}

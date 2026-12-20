@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import time
 from urllib.parse import urlencode
 
 import boto3
@@ -24,11 +25,28 @@ def enabled():
 def load():
     if os.environ["AUTH_MODE"] != "Google":
         raise ValueError
+    return Workspace(*google_settings())
+
+
+def google_settings():
     name = "/" + os.environ["STACK_NAME"] + "/auth/google"
     row = boto3.client("ssm").get_parameter(Name=name, WithDecryption=True)["Parameter"]
     if row["Type"] != "SecureString":
         raise ValueError
-    return Workspace(json.loads(row["Value"]), row["Version"])
+    return json.loads(row["Value"]), row["Version"]
+
+
+def verified_claims(token, audience):
+    from google.auth.transport.requests import Request
+    from google.oauth2.id_token import verify_oauth2_token
+
+    for attempt in range(3):
+        try:
+            return verify_oauth2_token(token, Request(), audience=audience)
+        except ValueError as exc:
+            if attempt == 2 or not str(exc).startswith("Token used too early"):
+                raise
+            time.sleep(1)
 
 
 def google_tokens(config, **params):
