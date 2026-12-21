@@ -79,12 +79,12 @@ export class AgentInbox extends DurableObject<Env> {
       // Coalesce: a burst of messages wakes the recipient once (one PR comment per COALESCE window).
       const recent = this.sql.exec(
         `SELECT 1 FROM messages WHERE id != ? AND notify = 1 AND state = 'pending' AND created > ?
-           AND (last_ring_status = 0 OR last_ring_status BETWEEN 200 AND 299) LIMIT 1`,
+           AND (last_ring_status = -1 OR last_ring_status BETWEEN 200 AND 299) LIMIT 1`,
         id, now - COALESCE_MS,
       ).toArray().length;
       if (!recent) {
-        // 0 = post in flight, so a concurrent send during the fetch is coalesced too.
-        this.sql.exec("UPDATE messages SET last_ring_status = 0 WHERE id = ?", id);
+        // -1 = post in flight, so a concurrent send during the fetch is coalesced too (0 means network failure).
+        this.sql.exec("UPDATE messages SET last_ring_status = -1 WHERE id = ?", id);
         ring_status = await this.notifyGithub(m.recipient, `Agent Channel wake ${id}`);
         this.sql.exec("UPDATE messages SET last_ring_status = ? WHERE id = ?", ring_status, id);
       }

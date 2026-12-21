@@ -396,4 +396,12 @@ describe("re-review fixes", () => {
     expect(gh).toHaveBeenCalledTimes(1);
     expect(await fireDueAlarm("muse")).toBe(false);
   });
+
+  it("a failed wake post does not silence the next message", async () => {
+    const gh = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => { throw new Error("network"); });
+    gh.mockImplementation(async () => new Response("{}", { status: 201 }));
+    await tool("muse-token", "send_message", { to: "duet", text: "a" });
+    await tool("muse-token", "send_message", { to: "duet", text: "b" });
+    expect(gh).toHaveBeenCalledTimes(2);
+  });
 });
