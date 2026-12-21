@@ -4,8 +4,6 @@ export interface Env {
   AGENT: DurableObjectNamespace<AgentInbox>;
   /** Secret. JSON {"agent": "<sha256 hex of that agent's bearer token>"}. Keys are the agent list. */
   TOKEN_HASHES: string;
-  /** Secret. JSON {"agent": "<sha256 hex of its poll-only hook token>"}. */
-  HOOK_TOKEN_HASHES?: string;
   /** Secret. sha256 hex of the owner's admin token. */
   ADMIN_TOKEN_HASH: string;
   /** Secret. Random key that signs OAuth clients, codes and tokens. Rotating it revokes every OAuth session. */

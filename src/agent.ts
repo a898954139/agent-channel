@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { sha256Hex } from "./crypto";
+import { safeEqual, sha256Hex } from "./crypto";
 import type { Env } from "./env";
 
 const MIN = 60_000;
@@ -9,6 +9,10 @@ export const RING_WAITS = [5 * MIN, 10 * MIN, 15 * MIN, 15 * MIN];
 export const MAX_RINGS = 3;
 const COALESCE_MS = 2 * MIN;
 const PAGE = 50;
+export const HOOK_TTL_MS = 90 * DAY;
+const HOOK_RENEW_MS = 14 * DAY;
+/** Status recorded when the wake PR is public, closed or from a fork; not retried. */
+export const PR_REFUSED = 412;
 
 export type Message = {
   sender: string;
@@ -52,6 +56,10 @@ export class AgentInbox extends DurableObject<Env> {
       state TEXT NOT NULL DEFAULT 'pending', acked_at INTEGER, finished_at INTEGER,
       rings INTEGER NOT NULL DEFAULT 0, next_ring INTEGER, escalated_at INTEGER, last_ring_status INTEGER,
       UNIQUE(sender, request_id))`);
+    // At most one poll-hook key per agent; only its sha256 is stored.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS hook(
+      one INTEGER PRIMARY KEY CHECK(one = 1), digest TEXT NOT NULL, identity TEXT NOT NULL,
+      expires INTEGER NOT NULL, last_check INTEGER)`);
   }
 
   private row(id: string): Row | undefined {
@@ -150,13 +158,44 @@ export class AgentInbox extends DurableObject<Env> {
     };
   }
 
-  /** Opaque digest of pending work for poll-only hooks; changes when work or ring count changes. */
-  async hookBatch(key: string) {
+  /** Replaces any earlier hook key, so a new setup revokes the old script. */
+  hookSetup(digest: string, identity: string, expires: number) {
+    this.sql.exec("INSERT OR REPLACE INTO hook(one, digest, identity, expires, last_check) VALUES (1, ?, ?, ?, NULL)", digest, identity, expires);
+  }
+
+  hookRevoke() {
+    this.sql.exec("DELETE FROM hook");
+  }
+
+  private hookRow() {
+    return this.sql.exec<{ digest: string; identity: string; expires: number; last_check: number | null }>("SELECT * FROM hook").toArray()[0];
+  }
+
+  /** identity = prefix of the agent's token hash: rotating the agent token also kills its hook. */
+  hookStatus(identity?: string) {
+    const r = this.hookRow();
+    if (!r) return null;
+    const now = Date.now();
+    return {
+      enabled: r.expires > now && (identity === undefined || r.identity === identity),
+      expires: new Date(r.expires).toISOString(),
+      renew: r.expires - now < HOOK_RENEW_MS, // time to call wake_hook setup again
+      last_check: r.last_check ? new Date(r.last_check).toISOString() : null,
+    };
+  }
+
+  /** Poll from the hook script: null if the key is wrong, expired or revoked; else "idle" or an opaque digest. */
+  async hookSignal(digest: string, identity: string) {
+    const r = this.hookRow();
+    const now = Date.now();
+    if (!r || !safeEqual(r.digest, digest) || r.identity !== identity || r.expires <= now) return null;
+    if (now - (r.last_check ?? 0) >= MIN) this.sql.exec("UPDATE hook SET last_check = ?", now);
     const ids = this.sql.exec<{ id: string; rings: number }>(
       "SELECT id, rings FROM messages WHERE state = 'pending' AND notify = 1 ORDER BY id",
     ).toArray();
     if (!ids.length) return "idle";
-    return (await sha256Hex(key + JSON.stringify(ids))).slice(0, 32);
+    // Changes when work or ring count changes; keyed by the hook key so it reveals nothing to others.
+    return (await sha256Hex(digest + JSON.stringify(ids))).slice(0, 32);
   }
 
   summary() {
@@ -170,6 +209,7 @@ export class AgentInbox extends DurableObject<Env> {
       started: c.started ?? 0,
       escalated: c.escalated ?? 0,
       oldest_pending: c.oldest ? new Date(c.oldest).toISOString() : null,
+      hook: this.hookStatus(),
     };
   }
 
@@ -229,16 +269,23 @@ export class AgentInbox extends DurableObject<Env> {
     const { GITHUB_TOKEN, GITHUB_REPO, GITHUB_PR, GITHUB_WAKE_AGENTS = "" } = this.env;
     if (!GITHUB_TOKEN || !GITHUB_REPO || !GITHUB_PR) return null;
     if (recipient !== null && !GITHUB_WAKE_AGENTS.split(",").map((s) => s.trim()).includes(recipient)) return null;
+    const headers = {
+      Authorization: `Bearer ${GITHUB_TOKEN}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "agent-channel",
+      "Content-Type": "application/json",
+    };
     try {
+      // Only ring a private, open, same-repo PR: a public PR would expose wake timing to anyone.
+      const pr = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/pulls/${GITHUB_PR}`, { redirect: "manual", headers });
+      if (pr.status !== 200) return pr.status;
+      const p: any = await pr.json();
+      const same = (side: any) => side?.repo?.private === true && String(side.repo.full_name).toLowerCase() === GITHUB_REPO.toLowerCase();
+      if (p?.state !== "open" || !same(p.base) || !same(p.head)) return PR_REFUSED;
       const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/issues/${GITHUB_PR}/comments`, {
         method: "POST",
         redirect: "manual",
-        headers: {
-          Authorization: `Bearer ${GITHUB_TOKEN}`,
-          Accept: "application/vnd.github+json",
-          "User-Agent": "agent-channel",
-          "Content-Type": "application/json",
-        },
+        headers,
         body: JSON.stringify({ body }),
       });
       return res.status;

@@ -2,6 +2,7 @@ import { safeEqual, sha256Hex } from "./crypto";
 import type { Env } from "./env";
 import { agentNames, handleRpc } from "./mcp";
 import { authenticate, challenge, handleOAuth } from "./oauth";
+import { hookSignal } from "./hook";
 
 export { AgentInbox } from "./agent";
 
@@ -36,20 +37,14 @@ export default {
       } catch {
         return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }, 400);
       }
-      const out = await handleRpc(env, agent, payload as any);
+      const out = await handleRpc(env, agent, payload as any, url.origin);
       return out ? json(out) : new Response(null, { status: 202 });
     }
 
     // Poll-only hook: answers "idle" or an opaque batch digest. Never returns message content.
-    const hook = /^\/hook\/([a-z0-9][a-z0-9_-]{0,31})$/.exec(path);
-    if (hook && req.method === "POST") {
-      const agent = hook[1];
-      const hooks = JSON.parse(env.HOOK_TOKEN_HASHES ?? "{}");
-      const expected = Object.hasOwn(hooks, agent) ? hooks[agent] : undefined;
-      const token = bearer(req);
-      if (!expected || !token || !safeEqual(await sha256Hex(token), expected)) return json({ error: "unauthorized" }, 401);
-      const batch = await env.AGENT.get(env.AGENT.idFromName(agent)).hookBatch(expected);
-      return json({ result: { batch } });
+    if (path === "/hook" && req.method === "POST") {
+      const batch = await hookSignal(env, bearer(req));
+      return batch ? json({ result: { batch } }) : json({ error: "unauthorized" }, 401);
     }
 
     if (path === "/admin/status" && req.method === "GET") {

@@ -11,7 +11,6 @@ export default defineConfig({
       miniflare: {
         bindings: {
           TOKEN_HASHES: JSON.stringify({ duet: h("duet-token"), muse: h("muse-token") }),
-          HOOK_TOKEN_HASHES: JSON.stringify({ muse: h("muse-hook-token") }),
           ADMIN_TOKEN_HASH: h("admin-token"),
           OAUTH_KEY: "test-oauth-key-0123456789abcdef",
           GITHUB_TOKEN: "gh-test",

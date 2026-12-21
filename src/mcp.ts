@@ -1,6 +1,7 @@
 import type { Env } from "./env";
+import { wakeHook } from "./hook";
 
-export const SERVER_INFO = { name: "agent-channel", version: "0.5.0-cf" };
+export const SERVER_INFO = { name: "agent-channel", version: "0.6.0-cf" };
 const STR = { type: "string" };
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/;
 const MAX_TEXT = 16_000;
@@ -34,6 +35,13 @@ export const TOOLS = [
     ["recipient", "wake_id"],
   ),
   tool("status", "Who you are, which agents exist, and your inbox counts.", {}),
+  tool(
+    "wake_hook",
+    "Poll-only wake script for hosts whose hooks have no MCP credentials. setup returns a private script with a 90-day key " +
+      "(replaces any earlier one); status shows expiry and renew=true 14 days ahead; revoke disables it.",
+    { action: { type: "string", enum: ["setup", "status", "revoke"] } },
+    ["action"],
+  ),
 ];
 
 type Rpc = { jsonrpc?: string; id?: unknown; method?: unknown; params?: any };
@@ -54,7 +62,7 @@ export function agentNames(env: Env): Record<string, string> {
   return JSON.parse(env.TOKEN_HASHES);
 }
 
-async function callTool(env: Env, agent: string, name: string, a: Record<string, unknown>) {
+async function callTool(env: Env, agent: string, name: string, a: Record<string, unknown>, origin: string) {
   const agents = agentNames(env);
   const stub = (who: string) => env.AGENT.get(env.AGENT.idFromName(who));
   switch (name) {
@@ -87,6 +95,8 @@ async function callTool(env: Env, agent: string, name: string, a: Record<string,
       if (!s) throw new Error("unknown wake_id");
       return s;
     }
+    case "wake_hook":
+      return wakeHook(env, agent, a.action, origin);
     case "status":
       return { me: agent, agents: Object.keys(agents), inbox: await stub(agent).summary() };
   }
@@ -94,7 +104,7 @@ async function callTool(env: Env, agent: string, name: string, a: Record<string,
 }
 
 /** JSON-RPC for MCP Streamable HTTP (JSON responses only). Returns null for notifications. */
-export async function handleRpc(env: Env, agent: string, p: Rpc) {
+export async function handleRpc(env: Env, agent: string, p: Rpc, origin: string) {
   if (!p || typeof p !== "object" || p.jsonrpc !== "2.0" || typeof p.method !== "string") return err(p?.id, -32600, "invalid request");
   const params = p.params ?? {};
   if (p.method.startsWith("notifications/")) return null;
@@ -113,7 +123,7 @@ export async function handleRpc(env: Env, agent: string, p: Rpc) {
       const args = params.arguments ?? {};
       if (typeof args !== "object" || Array.isArray(args)) return err(p.id, -32602, "arguments must be an object");
       try {
-        const out = await callTool(env, agent, params.name, args);
+        const out = await callTool(env, agent, params.name, args, origin);
         if (out === undefined) return err(p.id, -32602, `unknown tool: ${params.name}`);
         return ok(p.id, { content: [{ type: "text", text: JSON.stringify(out) }], isError: false });
       } catch (e) {
