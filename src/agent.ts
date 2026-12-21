@@ -79,10 +79,12 @@ export class AgentInbox extends DurableObject<Env> {
       // Coalesce: a burst of messages wakes the recipient once (one PR comment per COALESCE window).
       const recent = this.sql.exec(
         `SELECT 1 FROM messages WHERE id != ? AND notify = 1 AND state = 'pending' AND created > ?
-           AND last_ring_status BETWEEN 200 AND 299 LIMIT 1`,
+           AND (last_ring_status = 0 OR last_ring_status BETWEEN 200 AND 299) LIMIT 1`,
         id, now - COALESCE_MS,
       ).toArray().length;
       if (!recent) {
+        // 0 = post in flight, so a concurrent send during the fetch is coalesced too.
+        this.sql.exec("UPDATE messages SET last_ring_status = 0 WHERE id = ?", id);
         ring_status = await this.notifyGithub(m.recipient, `Agent Channel wake ${id}`);
         this.sql.exec("UPDATE messages SET last_ring_status = ? WHERE id = ?", ring_status, id);
       }
@@ -178,7 +180,8 @@ export class AgentInbox extends DurableObject<Env> {
   async alarm() {
     const now = Date.now();
     const due = this.sql.exec<Row>(
-      "SELECT * FROM messages WHERE state = 'pending' AND next_ring IS NOT NULL AND next_ring <= ? ORDER BY id", now,
+      "SELECT * FROM messages WHERE state = 'pending' AND next_ring IS NOT NULL AND next_ring <= ? ORDER BY id",
+      now + COALESCE_MS, // also take rows due soon, so a staggered burst shares one comment and one schedule
     ).toArray();
     // One DO = one recipient, so each alarm posts at most one re-ring and one escalation comment.
     const reRing = due.filter((r) => r.rings < MAX_RINGS);
@@ -197,8 +200,9 @@ export class AgentInbox extends DurableObject<Env> {
         null,
         `Agent Channel escalation ${escalate.map((r) => r.id).join(" ")}: ${escalate[0].recipient} did not acknowledge after ${MAX_RINGS} re-rings. Owner action needed.`,
       );
-      // A failed post is retried on a later alarm; no GitHub configured means /admin is the only channel.
-      const retry = status !== null && (status < 200 || status > 299) ? now + RING_WAITS[MAX_RINGS] : null;
+      // Retry transient failures (network, 429, 5xx) later; bad token/repo (4xx) or no GitHub leaves /admin as the record.
+      const transient = status === 0 || status === 429 || (status !== null && status >= 500);
+      const retry = transient ? now + RING_WAITS[MAX_RINGS] : null;
       for (const r of escalate) {
         this.sql.exec(
           "UPDATE messages SET escalated_at = COALESCE(escalated_at, ?), next_ring = ?, last_ring_status = ? WHERE id = ?",

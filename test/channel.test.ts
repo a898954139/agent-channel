@@ -305,8 +305,8 @@ describe("review fixes", () => {
     expect((await tool("duet-token", "wake_status", { recipient: "muse", wake_id: sent.wake_id })).escalated).not.toBeNull();
   });
 
-  it("retries an escalation comment that GitHub rejected", async () => {
-    const gh = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 403 }));
+  it("retries an escalation comment after a transient GitHub failure", async () => {
+    const gh = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 503 }));
     await tool("duet-token", "send_message", { to: "muse", text: "x" });
     for (let i = 0; i < 4; i++) await fireDueAlarm("muse");
     expect(gh).toHaveBeenCalledTimes(1);
@@ -338,5 +338,62 @@ describe("review fixes", () => {
   it("refuses registrations whose client_id would be unusable", async () => {
     const uris = Array.from({ length: 8 }, (_, i) => `http://127.0.0.1:4${i}000/${"p".repeat(480)}`);
     expect((await SELF.fetch(`${BASE}/oauth/register`, { method: "POST", body: JSON.stringify({ redirect_uris: uris }) })).status).toBe(400);
+  });
+});
+
+describe("re-review fixes", () => {
+  const alarmAt = (agent: string) => runInDurableObject(stub(agent), (_o, s) => s.storage.getAlarm());
+
+  it("re-rings follow 10 then 15 minute gaps, then escalation after 15", async () => {
+    githubSpy();
+    await tool("muse-token", "send_message", { to: "duet", text: "x" });
+    for (const gap of [10, 15, 15]) {
+      const before = Date.now();
+      await fireDueAlarm("duet");
+      const next = (await alarmAt("duet"))! - before;
+      expect(next).toBeGreaterThanOrEqual(gap * 60_000);
+      expect(next).toBeLessThan(gap * 60_000 + 5_000);
+    }
+  });
+
+  it("wakes again once the earlier message is acknowledged", async () => {
+    const gh = githubSpy();
+    const a = await tool("muse-token", "send_message", { to: "duet", text: "a" });
+    await tool("duet-token", "ack_wake", { wake_id: a.wake_id });
+    await tool("muse-token", "send_message", { to: "duet", text: "b" });
+    expect(gh).toHaveBeenCalledTimes(2);
+  });
+
+  it("wakes again after the 2 minute window", async () => {
+    const gh = githubSpy();
+    const a = await tool("muse-token", "send_message", { to: "duet", text: "a" });
+    await runInDurableObject(stub("duet"), (_o, s) => {
+      s.storage.sql.exec("UPDATE messages SET created = ? WHERE id = ?", Date.now() - 3 * 60_000, a.wake_id);
+    });
+    await tool("muse-token", "send_message", { to: "duet", text: "b" });
+    expect(gh).toHaveBeenCalledTimes(2);
+  });
+
+  it("a staggered burst re-rings in one comment and shares a schedule", async () => {
+    const gh = githubSpy();
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) ids.push((await tool("muse-token", "send_message", { to: "duet", text: `m${i}` })).wake_id);
+    // Real-looking spread: first due now, the others 30 s and 60 s later.
+    await runInDurableObject(stub("duet"), (_o, s) => {
+      ids.forEach((id, i) => s.storage.sql.exec("UPDATE messages SET next_ring = ? WHERE id = ?", Date.now() + i * 30_000, id));
+    });
+    await runDurableObjectAlarm(stub("duet"));
+    expect(gh).toHaveBeenCalledTimes(2);
+    for (const id of ids) expect(String((gh.mock.calls[1][1] as RequestInit).body)).toContain(id);
+    const rings = await Promise.all(ids.map(async (id) => (await tool("muse-token", "wake_status", { recipient: "duet", wake_id: id })).rings));
+    expect(rings).toEqual([1, 1, 1]);
+  });
+
+  it("does not retry an escalation GitHub refused permanently (bad token)", async () => {
+    const gh = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 401 }));
+    await tool("duet-token", "send_message", { to: "muse", text: "x" });
+    for (let i = 0; i < 4; i++) await fireDueAlarm("muse");
+    expect(gh).toHaveBeenCalledTimes(1);
+    expect(await fireDueAlarm("muse")).toBe(false);
   });
 });

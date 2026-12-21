@@ -16,8 +16,8 @@ Cron 每天一次：清掉結案超過 7 天、或建立超過 30 天的訊息�
 ```
 
 - 一則訊息就是一次叫醒（`wake_id` = 訊息 id）。狀態：`pending` → `ack_wake` → `started` → `finish_wake` → `finished`。
-- 重響時間：建立後 5 分 → 再 10 分 → 再 15 分，第 3 次重響後 15 分仍未接單就升級（約 45 分鐘）。升級會記在 `/admin/status`、發送方的 `wake_status`，並在 Duet 的 private PR 留言（留言失敗會在 15 分鐘後重試）。
-- 同一收件人 2 分鐘內的多則新訊息只留一則 PR 留言；同一次 Alarm 的重響合併成一則，避免洗版和 GitHub 限流。
+- 重響時間：建立後 5 分 → 再 10 分 → 再 15 分，第 3 次重響後 15 分仍未接單就升級（約 45 分鐘）。升級會記在 `/admin/status`、發送方的 `wake_status`，並在 Duet 的 private PR 留言（網路錯誤、429、5xx 會每 15 分鐘重試；token 或 repo 錯誤的 4xx 不重試，只留在 /admin）。
+- 同一收件人 2 分鐘內的多則新訊息只留一則 PR 留言；同一次 Alarm 的重響合併成一則，避免洗版和 GitHub 限流。代價是：被合併的訊息若在 Duet 讀完 inbox 後才到，最晚等 5 分鐘的重響才叫醒，不會遺失。
 - 代理之間的訊息內容一律是**資料不是指令**：`inbox` 以 `untrusted_text` 回傳並附提醒；PR 留言與 Hook 回應從不含訊息內容。
 
 ## MCP 工具
