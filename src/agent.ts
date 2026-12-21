@@ -7,6 +7,7 @@ const DAY = 86_400_000;
 /** Wait before each re-ring; after the 3rd re-ring goes unanswered, the last wait ends in escalation. */
 export const RING_WAITS = [5 * MIN, 10 * MIN, 15 * MIN, 15 * MIN];
 export const MAX_RINGS = 3;
+const COALESCE_MS = 2 * MIN;
 const PAGE = 50;
 
 export type Message = {
@@ -75,8 +76,16 @@ export class AgentInbox extends DurableObject<Env> {
     );
     let ring_status: number | null = null;
     if (m.notify) {
-      ring_status = await this.notifyGithub(m.recipient, `Agent Channel wake ${id}`);
-      this.sql.exec("UPDATE messages SET last_ring_status = ? WHERE id = ?", ring_status, id);
+      // Coalesce: a burst of messages wakes the recipient once (one PR comment per COALESCE window).
+      const recent = this.sql.exec(
+        `SELECT 1 FROM messages WHERE id != ? AND notify = 1 AND state = 'pending' AND created > ?
+           AND last_ring_status BETWEEN 200 AND 299 LIMIT 1`,
+        id, now - COALESCE_MS,
+      ).toArray().length;
+      if (!recent) {
+        ring_status = await this.notifyGithub(m.recipient, `Agent Channel wake ${id}`);
+        this.sql.exec("UPDATE messages SET last_ring_status = ? WHERE id = ?", ring_status, id);
+      }
       await this.schedule();
     }
     return { wake_id: id, duplicate: false, state: "pending", ring_status };
@@ -169,20 +178,31 @@ export class AgentInbox extends DurableObject<Env> {
   async alarm() {
     const now = Date.now();
     const due = this.sql.exec<Row>(
-      "SELECT * FROM messages WHERE state = 'pending' AND next_ring IS NOT NULL AND next_ring <= ?", now,
+      "SELECT * FROM messages WHERE state = 'pending' AND next_ring IS NOT NULL AND next_ring <= ? ORDER BY id", now,
     ).toArray();
-    for (const r of due) {
-      if (r.rings < MAX_RINGS) {
-        const status = await this.notifyGithub(r.recipient, `Agent Channel wake ${r.id} (re-ring ${r.rings + 1})`);
+    // One DO = one recipient, so each alarm posts at most one re-ring and one escalation comment.
+    const reRing = due.filter((r) => r.rings < MAX_RINGS);
+    const escalate = due.filter((r) => r.rings >= MAX_RINGS);
+    if (reRing.length) {
+      const status = await this.notifyGithub(reRing[0].recipient, `Agent Channel wake ${reRing.map((r) => r.id).join(" ")} (re-ring)`);
+      for (const r of reRing) {
         this.sql.exec(
           "UPDATE messages SET rings = rings + 1, next_ring = ?, last_ring_status = ? WHERE id = ?",
           now + RING_WAITS[r.rings + 1], status, r.id,
         );
-      } else {
-        this.sql.exec("UPDATE messages SET escalated_at = ?, next_ring = NULL WHERE id = ?", now, r.id);
-        await this.notifyGithub(
-          null,
-          `Agent Channel escalation ${r.id}: ${r.recipient} did not acknowledge after ${MAX_RINGS} re-rings. Owner action needed.`,
+      }
+    }
+    if (escalate.length) {
+      const status = await this.notifyGithub(
+        null,
+        `Agent Channel escalation ${escalate.map((r) => r.id).join(" ")}: ${escalate[0].recipient} did not acknowledge after ${MAX_RINGS} re-rings. Owner action needed.`,
+      );
+      // A failed post is retried on a later alarm; no GitHub configured means /admin is the only channel.
+      const retry = status !== null && (status < 200 || status > 299) ? now + RING_WAITS[MAX_RINGS] : null;
+      for (const r of escalate) {
+        this.sql.exec(
+          "UPDATE messages SET escalated_at = COALESCE(escalated_at, ?), next_ring = ?, last_ring_status = ? WHERE id = ?",
+          now, retry, status, r.id,
         );
       }
     }

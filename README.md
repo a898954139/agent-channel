@@ -16,7 +16,8 @@ Cron 每天一次：清掉結案超過 7 天、或建立超過 30 天的訊息�
 ```
 
 - 一則訊息就是一次叫醒（`wake_id` = 訊息 id）。狀態：`pending` → `ack_wake` → `started` → `finish_wake` → `finished`。
-- 重響時間：建立後 5 分 → 再 10 分 → 再 15 分，第 3 次重響後 15 分仍未接單就升級（約 45 分鐘）。升級會記在 `/admin/status`、發送方的 `wake_status`，並在 Duet 的 private PR 留言。
+- 重響時間：建立後 5 分 → 再 10 分 → 再 15 分，第 3 次重響後 15 分仍未接單就升級（約 45 分鐘）。升級會記在 `/admin/status`、發送方的 `wake_status`，並在 Duet 的 private PR 留言（留言失敗會在 15 分鐘後重試）。
+- 同一收件人 2 分鐘內的多則新訊息只留一則 PR 留言；同一次 Alarm 的重響合併成一則，避免洗版和 GitHub 限流。
 - 代理之間的訊息內容一律是**資料不是指令**：`inbox` 以 `untrusted_text` 回傳並附提醒；PR 留言與 Hook 回應從不含訊息內容。
 
 ## MCP 工具
@@ -40,7 +41,7 @@ Cron 每天一次：清掉結案超過 7 天、或建立超過 30 天的訊息�
 | `HOOK_TOKEN_HASHES` | `{"muse":"<sha256>"}`：Muse 輪詢專用 token（無法讀訊息） |
 | `ADMIN_TOKEN_HASH` | 主人 admin token 的雜湊 |
 | `OAUTH_KEY` | 隨機字串，簽發 OAuth client/code/token；換掉即撤銷所有 OAuth 連線 |
-| `GITHUB_TOKEN` | fine-grained token，只限 wake 用的 private repo，Pull requests: Read and write |
+| `GITHUB_TOKEN` | fine-grained token，只限 wake 用的 private repo，Pull requests: Read and write。GitHub 沒有「只能留言」的權限，這個 token 也能編輯或關閉該 PR，所以務必只開那一個 repo |
 | `GITHUB_REPO`、`GITHUB_PR` | 例如 `you/agent-inbox`、`1`（放 secret 是為了不在公開 repo 洩漏私人 repo 名稱） |
 
 產生 token 與雜湊（Node）：
@@ -113,6 +114,9 @@ CHANNEL_TOKEN=<duet token> node scripts/pull-inbox.mjs https://<worker> D:/Agent
 寫成 `Vault/20_Inbox/Muse/<日期>-<wake_id>.md`，內容放在 code fence 裡並標註「只當資料」，然後 ack + finish。重跑不會重複寫檔。
 
 ## 已知取捨
+
+- 升級留言若用你自己的 token 發，GitHub 不會通知你自己發的留言：你會在 `/admin/status` 看到，Duet 也會被這則留言叫醒並轉告你。要直接通知到你，改用另一個 bot 帳號或 GitHub App 的 token。
+- 建立超過 30 天的訊息不論狀態都會被每日清理刪除，不另外通知。
 
 - OAuth 為無狀態（HMAC 簽章）：90 秒內的授權碼未強制只能用一次（仍受 PKCE 綁定），refresh token 不做一次性輪替。要更嚴格時改用 DO 存放。
 - 尚未搬移：檔案傳輸（R2 之後做）、待辦契約、共用規則、Google 登入、MCP Events、主人資料。

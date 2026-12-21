@@ -2,6 +2,7 @@ import { createScheduledController, env, runDurableObjectAlarm, runInDurableObje
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import { authenticate } from "../src/oauth";
+import { RING_WAITS } from "../src/agent";
 import type { Env } from "../src/env";
 
 const E = env as unknown as Env;
@@ -270,5 +271,72 @@ describe("OAuth for Claude", () => {
   it("refuses a wrong agent credential", async () => {
     const { client_id }: any = await (await register()).json();
     expect((await authorize(client_id, "wrong")).status).toBe(403);
+  });
+});
+
+describe("review fixes", () => {
+  it("rings on the agreed schedule: 5, 10, 15 min, then escalation 15 min later", async () => {
+    githubSpy();
+    expect(RING_WAITS).toEqual([5, 10, 15, 15].map((m) => m * 60_000));
+    const before = Date.now();
+    await tool("muse-token", "send_message", { to: "duet", text: "x" });
+    const alarm = await runInDurableObject(stub("duet"), (_o, s) => s.storage.getAlarm());
+    expect(alarm! - before).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(alarm! - before).toBeLessThan(5 * 60_000 + 5_000);
+  });
+
+  it("a burst of messages posts one wake comment and one combined re-ring", async () => {
+    const gh = githubSpy();
+    const ids = [];
+    for (let i = 0; i < 3; i++) ids.push((await tool("muse-token", "send_message", { to: "duet", text: `m${i}` })).wake_id);
+    expect(gh).toHaveBeenCalledTimes(1);
+    await fireDueAlarm("duet");
+    expect(gh).toHaveBeenCalledTimes(2);
+    const body = String((gh.mock.calls[1][1] as RequestInit).body);
+    for (const id of ids) expect(body).toContain(id);
+  });
+
+  it("escalates a Muse-bound message by PR comment even though Muse is not PR-woken", async () => {
+    const gh = githubSpy();
+    const sent = await tool("duet-token", "send_message", { to: "muse", text: "x" });
+    for (let i = 0; i < 4; i++) await fireDueAlarm("muse");
+    expect(gh).toHaveBeenCalledTimes(1); // only the escalation; Muse wakes by polling
+    expect(String((gh.mock.calls[0][1] as RequestInit).body)).toMatch(/escalation .*muse did not acknowledge/);
+    expect((await tool("duet-token", "wake_status", { recipient: "muse", wake_id: sent.wake_id })).escalated).not.toBeNull();
+  });
+
+  it("retries an escalation comment that GitHub rejected", async () => {
+    const gh = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 403 }));
+    await tool("duet-token", "send_message", { to: "muse", text: "x" });
+    for (let i = 0; i < 4; i++) await fireDueAlarm("muse");
+    expect(gh).toHaveBeenCalledTimes(1);
+    gh.mockImplementation(async () => new Response("{}", { status: 201 }));
+    expect(await fireDueAlarm("muse")).toBe(true);
+    expect(gh).toHaveBeenCalledTimes(2);
+    expect(await fireDueAlarm("muse")).toBe(false); // delivered, no more retries
+  });
+
+  it("rejects inherited object names as recipients and hook agents", async () => {
+    for (const to of ["constructor", "toString", "__proto__"]) {
+      await expect(tool("muse-token", "send_message", { to, text: "x" })).rejects.toThrow("unknown recipient");
+    }
+    expect((await hook("muse-hook-token", "constructor")).status).toBe(401);
+  });
+
+  it("consent page lets the form redirect back to the client origin", async () => {
+    const { client_id }: any = await (
+      await SELF.fetch(`${BASE}/oauth/register`, { method: "POST", body: JSON.stringify({ redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] }) })
+    ).json();
+    const q = new URLSearchParams({
+      client_id, redirect_uri: "https://claude.ai/api/mcp/auth_callback", response_type: "code",
+      code_challenge: "a".repeat(43), code_challenge_method: "S256",
+    });
+    const csp = (await SELF.fetch(`${BASE}/oauth/authorize?${q}`)).headers.get("Content-Security-Policy")!;
+    expect(csp).toContain("form-action 'self' https://claude.ai;");
+  });
+
+  it("refuses registrations whose client_id would be unusable", async () => {
+    const uris = Array.from({ length: 8 }, (_, i) => `http://127.0.0.1:4${i}000/${"p".repeat(480)}`);
+    expect((await SELF.fetch(`${BASE}/oauth/register`, { method: "POST", body: JSON.stringify({ redirect_uris: uris }) })).status).toBe(400);
   });
 });

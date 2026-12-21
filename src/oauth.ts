@@ -56,7 +56,8 @@ async function issue(env: Env, agent: string, h: string, client: string) {
   });
 }
 
-function page(body: string, status = 200) {
+/** formAction: extra origin the consent form may redirect to; Chromium applies form-action to the post-submit redirect. */
+function page(body: string, status = 200, formAction = "") {
   return new Response(
     `<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width">` +
       `<title>Agent Channel 授權</title><style>body{font:18px/1.6 system-ui;max-width:32em;margin:10vh auto;padding:1em}` +
@@ -66,7 +67,7 @@ function page(body: string, status = 200) {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
-        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${formAction}; frame-ancestors 'none'`,
         "Referrer-Policy": "no-referrer",
       },
     },
@@ -104,6 +105,7 @@ export async function handleOAuth(req: Request, env: Env, url: URL): Promise<Res
         return json({ error: "invalid_redirect_uri" }, 400);
       }
       const client_id = await seal(env.OAUTH_KEY, "client", { r: uris }, 365 * 86400);
+      if (client_id.length > 4096) return json({ error: "invalid_client_metadata" }, 400); // unseal's limit
       return json(
         {
           client_id,
@@ -138,6 +140,8 @@ export async function handleOAuth(req: Request, env: Env, url: URL): Promise<Res
           `<form method="post" action="/oauth/authorize"><input type="hidden" name="req" value="${esc(pending)}">` +
           `<p><label>代理金鑰 <input type="password" name="credential" required autocomplete="off"></label></p>` +
           `<button>同意並連接</button> <button name="deny" value="1" formnovalidate>取消</button></form>`,
+        200,
+        new URL(q.redirect_uri).origin,
       );
     }
 

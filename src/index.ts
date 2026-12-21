@@ -15,8 +15,9 @@ function bearer(req: Request): string | null {
 }
 
 async function readJson(req: Request): Promise<unknown> {
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) throw new Error("too large");
   const text = await req.text();
-  if (text.length > MAX_BODY) throw new Error("too large");
+  if (new TextEncoder().encode(text).length > MAX_BODY) throw new Error("too large");
   return JSON.parse(text);
 }
 
@@ -43,7 +44,8 @@ export default {
     const hook = /^\/hook\/([a-z0-9][a-z0-9_-]{0,31})$/.exec(path);
     if (hook && req.method === "POST") {
       const agent = hook[1];
-      const expected = JSON.parse(env.HOOK_TOKEN_HASHES ?? "{}")[agent];
+      const hooks = JSON.parse(env.HOOK_TOKEN_HASHES ?? "{}");
+      const expected = Object.hasOwn(hooks, agent) ? hooks[agent] : undefined;
       const token = bearer(req);
       if (!expected || !token || !safeEqual(await sha256Hex(token), expected)) return json({ error: "unauthorized" }, 401);
       const batch = await env.AGENT.get(env.AGENT.idFromName(agent)).hookBatch(expected);

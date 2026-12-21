@@ -60,7 +60,7 @@ async function callTool(env: Env, agent: string, name: string, a: Record<string,
   switch (name) {
     case "send_message": {
       const to = str(a.to, "to", null, false)!;
-      if (!(to in agents) || to === agent) throw new Error("unknown recipient");
+      if (!Object.hasOwn(agents, to) || to === agent) throw new Error("unknown recipient");
       const text = str(a.text, "text", null, false)!;
       if (text.length > MAX_TEXT) throw new Error("text too long");
       if (a.notify !== undefined && typeof a.notify !== "boolean") throw new Error("invalid notify");
@@ -82,7 +82,7 @@ async function callTool(env: Env, agent: string, name: string, a: Record<string,
       return stub(agent).finish(str(a.wake_id, "wake_id", ID_RE, false)!);
     case "wake_status": {
       const to = str(a.recipient, "recipient", null, false)!;
-      if (!(to in agents)) throw new Error("unknown recipient");
+      if (!Object.hasOwn(agents, to)) throw new Error("unknown recipient");
       const s = await stub(to).status(str(a.wake_id, "wake_id", ID_RE, false)!, agent);
       if (!s) throw new Error("unknown wake_id");
       return s;
