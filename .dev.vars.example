@@ -1,0 +1,8 @@
+TOKEN_HASHES='{"duet":"<sha256 of duet token>","muse":"<sha256 of muse token>"}'
+HOOK_TOKEN_HASHES='{"muse":"<sha256 of muse hook token>"}'
+ADMIN_TOKEN_HASH=<sha256 of admin token>
+OAUTH_KEY=<random string>
+# Optional, to test real PR wake-ups locally:
+# GITHUB_TOKEN=
+# GITHUB_REPO=you/agent-inbox
+# GITHUB_PR=1

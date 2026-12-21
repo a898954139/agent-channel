@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agent-channel",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-15",
+  "durable_objects": { "bindings": [{ "name": "AGENT", "class_name": "AgentInbox" }] },
+  // Free plan: Durable Objects must be SQLite-backed.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AgentInbox"] }],
+  // Daily cleanup: finished > 7 days, anything > 30 days.
+  "triggers": { "crons": ["17 19 * * *"] },
+  "vars": {
+    "GITHUB_WAKE_AGENTS": "duet",
+    "OAUTH_REDIRECTS": "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback"
+  },
+  "observability": { "enabled": true }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "agent-channel",
+  "version": "0.5.0-cf",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "types": "wrangler types",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "typescript": "^7.1.2",
+    "vitest": "~4.1.0",
+    "wrangler": "^4.176.0"
+  }
+}
